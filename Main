@@ -1,0 +1,905 @@
+--[[
+  RENPŌ [Run] / PraxDeckbuilder — Smart Auto (Rayfield Gen2)
+  Prioritas: MENANG dulu, lalu MINIMALKAN kehilangan HP.
+  Semua aksi tetap lewat remote resmi game + stamp ActionPayloadControls.
+]]
+
+getgenv().RENPO_SMART_STOP = false
+
+-- Bersihkan window lama kalau script dijalankan ulang
+local function purgeOldWindows()
+    local roots = { game.Players.LocalPlayer.PlayerGui }
+    local ok, hui = pcall(gethui)
+    if ok and hui then
+        roots[#roots + 1] = hui
+    end
+    for _, root in ipairs(roots) do
+        for _, sg in ipairs(root:GetChildren()) do
+            if sg:IsA("ScreenGui") then
+                for _, d in ipairs(sg:GetDescendants()) do
+                    if d:IsA("TextLabel") and tostring(d.Text) == "RENPŌ Smart Auto" then
+                        pcall(function() sg:Destroy() end)
+                        break
+                    end
+                end
+            end
+        end
+    end
+end
+pcall(purgeOldWindows)
+
+local Rayfield = loadstring(game:HttpGet("https://sirius.menu/gen2"))()
+local Window = Rayfield:CreateWindow({ name = "RENPŌ Smart Auto", sidebarLayout = true })
+
+local Main = Window:CreateTab({ name = "Auto", icon = "lucide:bot" })
+local Tune = Window:CreateTab({ name = "Tune", icon = "lucide:sliders-horizontal" })
+local LogTab = Window:CreateTab({ name = "Log", icon = "lucide:scroll-text" })
+
+local console = LogTab:CreateConsole({
+    name = "Activity", height = 300, follow = true, maxLines = 400,
+})
+
+local cfg = {
+    enabled = false,
+    winFirst = true,
+    minHpLoss = true,
+    delay = 0.35,
+    poll = 0.55,
+    healAt = 0.65,
+    maxSpend = 999,
+    battle = true,
+    map = true,
+    event = true,
+    reward = true,
+    shop = true,
+    rest = true,
+    treasure = true,
+    cardChoice = true,
+    requirement = true,
+    hackChoice = true,
+}
+
+getgenv().RENPO_SMART_ENABLE = function(v)
+    cfg.enabled = v
+end
+
+local function log(msg)
+    pcall(function()
+        console:Append(os.date("%H:%M:%S") .. "  " .. tostring(msg))
+    end)
+end
+
+---------------------------------------------------------------------
+-- Remote + helpers (didefinisikan sebelum UI supaya callback bisa pakai)
+---------------------------------------------------------------------
+local Players = game:GetService("Players")
+local LocalPlayer = Players.LocalPlayer
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local Prax = ReplicatedStorage:WaitForChild("PraxDeckbuilder")
+local Remotes = Prax:WaitForChild("Remotes")
+local GetState = Remotes:WaitForChild("GetState")
+local Action = Remotes:WaitForChild("Action")
+local APC = require(LocalPlayer.PlayerScripts:WaitForChild("ActionPayloadControls"))
+
+local seq = 0
+local lastAction = 0
+local lastWaveEnd = 0
+local lastPlay = {}
+local lastEndTurn = 0
+
+local function getState()
+    local ok, st = pcall(function()
+        return GetState:InvokeServer()
+    end)
+    if ok and type(st) == "table" then
+        return st
+    end
+    return nil
+end
+
+local function num(v, default)
+    local n = tonumber(v)
+    if n then return n end
+    return default or 0
+end
+
+---------------------------------------------------------------------
+-- UI
+---------------------------------------------------------------------
+local masterToggle
+masterToggle = Main:CreateToggle({
+    name = "Master Auto",
+    description = "Nyalaikan semua otomatisasi",
+    value = false,
+    flag = "MasterAuto",
+    callback = function(v)
+        cfg.enabled = v
+        log("Master auto: " .. tostring(v))
+    end,
+})
+
+Main:CreateKeybind({
+    name = "Toggle Key",
+    value = Enum.KeyCode.P,
+    callback = function()
+        masterToggle:Set(not cfg.enabled)
+    end,
+})
+
+Main:CreateToggle({
+    name = "Prioritize Winning",
+    description = "Pilih kartu/path yang paling mungkin menang",
+    value = true,
+    flag = "WinFirst",
+    callback = function(v) cfg.winFirst = v end,
+})
+
+Main:CreateToggle({
+    name = "Minimize HP Loss",
+    description = "Blokir damage masuk dan hindari pilihan yang buang HP",
+    value = true,
+    flag = "MinHp",
+    callback = function(v) cfg.minHpLoss = v end,
+})
+
+local function subsystem(name, key, flag)
+    Main:CreateToggle({
+        name = name,
+        value = true,
+        flag = flag,
+        callback = function(v) cfg[key] = v end,
+    })
+end
+
+subsystem("Auto Battle", "battle", "AutoBattle")
+subsystem("Auto Path (Map)", "map", "AutoPath")
+subsystem("Auto Event Choice", "event", "AutoEvent")
+subsystem("Auto Reward Choice", "reward", "AutoReward")
+subsystem("Auto Merchant Shop", "shop", "AutoShop")
+subsystem("Auto Rest Site", "rest", "AutoRest")
+subsystem("Auto Treasure", "treasure", "AutoTreasure")
+subsystem("Auto Discard / Card Choice", "cardChoice", "AutoCardChoice")
+subsystem("Auto Card Requirement", "requirement", "AutoRequirement")
+subsystem("Auto Hack Choice", "hackChoice", "AutoHack")
+
+Main:CreateButton({
+    name = "Log current state",
+    callback = function()
+        local s = getState()
+        if not s then log("State unavailable") return end
+        log(string.format("mode=%s phase=%s floor=%s hp=%s/%s gold=%s nrg=%s",
+            tostring(s.mode), tostring(s.runLifecycle and s.runLifecycle.phase),
+            tostring(s.floor), tostring(s.hp), tostring(s.maxHp), tostring(s.gold),
+            tostring(s.battle and s.battle.energy)))
+    end,
+})
+
+Main:CreateButton({
+    name = "Stop & Close",
+    callback = function()
+        getgenv().RENPO_SMART_STOP = true
+        cfg.enabled = false
+        pcall(function() Window:Destroy() end)
+        log("Smart Auto dimatikan.")
+    end,
+})
+
+Tune:CreateSlider({
+    name = "Action delay",
+    description = "Jeda antar aksi (detik)",
+    range = { 0.15, 1.0 },
+    value = 0.35,
+    flag = "ActionDelay",
+    callback = function(v) cfg.delay = v end,
+})
+
+Tune:CreateSlider({
+    name = "Poll interval",
+    description = "Jeda baca state (detik)",
+    range = { 0.2, 2.0 },
+    value = 0.55,
+    flag = "PollInterval",
+    callback = function(v) cfg.poll = v end,
+})
+
+Tune:CreateSlider({
+    name = "Heal below HP %",
+    description = "Rest Site heal kalau HP di bawah ini",
+    range = { 0.2, 0.95 },
+    value = 0.65,
+    flag = "HealAt",
+    callback = function(v) cfg.healAt = v end,
+})
+
+Tune:CreateSlider({
+    name = "Max spend per item",
+    description = "Batas Tix per pembelian",
+    range = { 20, 400 },
+    value = 999,
+    flag = "MaxSpend",
+    callback = function(v) cfg.maxSpend = v end,
+})
+
+---------------------------------------------------------------------
+-- Action sender
+---------------------------------------------------------------------
+local function fire(name, payload)
+    payload = payload or {}
+    seq = seq + 1
+    payload.clientActionId = table.concat({
+        "smart", tostring(LocalPlayer.UserId), tostring(seq), tostring(name),
+    }, ":")
+
+    local st = getState()
+    if not st then
+        return false
+    end
+    pcall(function()
+        APC.Stamp(name, payload, st, { party = true, route = true })
+    end)
+
+    local waitLeft = cfg.delay - (os.clock() - lastAction)
+    if waitLeft > 0 then
+        task.wait(waitLeft)
+    end
+    lastAction = os.clock()
+
+    local ok = pcall(function()
+        Action:FireServer(name, payload)
+    end)
+    if not ok then
+        log("Gagal kirim aksi " .. tostring(name))
+    end
+    return ok
+end
+
+---------------------------------------------------------------------
+--card scoring
+---------------------------------------------------------------------
+local function cardScore(c, b, enemies, incoming, needBlock, lethal)
+    local score = 0
+    local dmg = num(c.base_damage, 0) * math.max(1, num(c.hits, 1))
+    local blk = num(c.base_block, 0)
+    local cost = math.max(0, num(c.cost, 0))
+
+    for _, x in ipairs(enemies) do
+        local hp = num(x.e.hp, 0) + num(x.e.block, 0)
+        if dmg > 0 and dmg >= hp then
+            score = score + 120
+        end
+        if dmg > 0 then
+            score = score + x.dmg * 0.8
+        end
+    end
+
+    score = score + dmg * 3
+    if cfg.minHpLoss then
+        if blk > 0 and lethal then
+            score = score + 1000 + blk * 10
+        else
+            score = score + math.min(blk, needBlock) * 6
+        end
+    else
+        score = score + blk * 1.5
+    end
+
+    local d = string.lower(tostring(c.desc or c.printed_desc or ""))
+    if string.find(d, "draw", 1, true) then score = score + 12 end
+    if string.find(d, "heal", 1, true) then score = score + 10 end
+    if string.find(d, "burn", 1, true) or string.find(d, "poison", 1, true) then
+        score = score + 7
+    end
+    if string.find(d, "def", 1, true) or string.find(d, "block", 1, true) then
+        score = score + 3
+    end
+
+    local id = string.lower(tostring(c.id or ""))
+    if string.find(id, "clumsy", 1, true) or string.find(id, "curse", 1, true) then
+        score = score - 1000
+    end
+
+    if cfg.winFirst then
+        score = score * (1 + num(c.rarity, 0) * 0.15)
+    end
+
+    return score / math.max(1, cost + 0.5)
+end
+
+local function handleBattle(s)
+    local b = s.battle or {}
+    if b.playerTurn == false then
+        return
+    end
+
+    -- Kumpulkan SEMUA musuh yang masih hidup, aktif atau belum.
+    -- Bug sebelumnya: filter e.active membuat musuh wave berikutnya (active=false)
+    -- terabaikan saat musuh pertama mati -> script berhenti total.
+    local alive = {}
+    for i, e in ipairs(b.enemies or {}) do
+        if not e.dead and num(e.hp, 0) > 0 then
+            local intent = e.intent or {}
+            local dmg = 0
+            if tostring(intent.type or "") == "attack" then
+                dmg = num(intent.val, 0)
+            end
+            alive[#alive + 1] = { i = i, e = e, dmg = dmg, active = e.active == true }
+        end
+    end
+    if #alive == 0 then
+        return
+    end
+
+    -- Musuh dengan active=false (flying / wave berikutnya) TETAP bisa ditarget.
+    -- Ini penyebab script berhenti saat musuh pertama mati: semua musuh
+    -- dimasukkan, bukan hanya yang active.
+    local enemies = alive
+
+    local incoming = num(b.playerPendingStatusDamage, 0)
+    for _, x in ipairs(enemies) do
+        incoming = incoming + x.dmg
+    end
+    local needBlock = math.max(0, incoming - num(b.playerBlock, 0))
+    local myHp = num(s.hp, 0)
+    local lethal = needBlock >= myHp and myHp > 0
+
+    -- Pakai potion penyembuh dulu kalau HP kritis
+    if myHp > 0 and myHp / math.max(1, num(s.maxHp, 1)) < 0.5 then
+        for _, g in ipairs(s.inventoryGear or {}) do
+            if type(g) == "table" and g.id then
+                local desc = string.lower(tostring(g.desc or g.name or g.id))
+                if string.find(desc, "heal", 1, true) or string.find(desc, "restore", 1, true) then
+                    fire("UseConsumable", {
+                        consumableId = g.id,
+                        inventoryIndex = g.inventoryIndex,
+                        targetIndex = 1,
+                    })
+                    log("Pakai potion " .. tostring(g.id))
+                    return
+                end
+            end
+        end
+    end
+
+    local best = nil
+    for i, c in ipairs(b.hand or {}) do
+        local key = tostring(c.instanceId or c.id or i)
+        local recent = lastPlay[key]
+        if c.canPlay ~= false
+            and num(c.cost, 0) <= num(b.energy, 0)
+            and (not recent or os.clock() - recent > 1.5) then
+            local sc = cardScore(c, b, enemies, incoming, needBlock, lethal)
+            if not best or sc > best.score then
+                best = { i = i, c = c, score = sc, key = key }
+            end
+        end
+    end
+
+    if best then
+        local target = enemies[1].i
+        local bestTargetScore = -1
+        local dmg = num(best.c.base_damage, 0) * math.max(1, num(best.c.hits, 1))
+        for _, x in ipairs(enemies) do
+            local kill = (dmg > 0 and dmg >= num(x.e.hp, 0) + num(x.e.block, 0))
+            local ts = (kill and 1000 or 0) + x.dmg
+            if ts > bestTargetScore then
+                bestTargetScore = ts
+                target = x.i
+            end
+        end
+        lastPlay[best.key] = os.clock()
+        fire("PlayCard", {
+            handIndex = best.i,
+            cardInstanceId = best.c.instanceId or best.c.id,
+            targetIndex = target,
+        })
+        log(string.format("Play %s (cost %s, score %.1f) -> enemy %d",
+            tostring(best.c.name or best.c.id), tostring(best.c.cost), best.score, target))
+    elseif os.clock() - lastEndTurn > 2 then
+        lastEndTurn = os.clock()
+        fire("EndTurn", { confirmed = true, intent = "end_turn" })
+        log("EndTurn (incoming " .. tostring(incoming) .. ")")
+    end
+end
+
+---------------------------------------------------------------------
+--map / path choice
+---------------------------------------------------------------------
+local function roomTypeAt(s, idx)
+    local floors = (s.map or {}).floors or {}
+    local list = floors[idx]
+    if type(list) == "table" then
+        for _, r in ipairs(list) do
+            if type(r) == "table" and not r.visited then
+                return tostring(r.type or "combat"), r
+            end
+        end
+        if type(list[1]) == "table" then
+            return tostring(list[1].type or "combat"), list[1]
+        end
+    end
+    return "combat", nil
+end
+
+local function handleMap(s)
+    local available = (s.map or {}).available or {}
+    if #available == 0 then
+        return
+    end
+
+    local hpPct = num(s.hp, 1) / math.max(1, num(s.maxHp, 1))
+    local gold = num(s.gold, 0)
+
+    local weights = {
+        combat = 55,
+        elite = hpPct > 0.65 and 95 or 12,
+        boss = hpPct > 0.7 and 105 or 15,
+        event = 60,
+        rest = hpPct < cfg.healAt and 130 or 30,
+        shop = gold >= 120 and 90 or 45,
+        treasure = 80,
+        unknown = 50,
+    }
+
+    local bestPos, bestScore, bestType = 1, -1, "combat"
+    for pos, idx in ipairs(available) do
+        local typ = roomTypeAt(s, idx)
+        local sc = weights[typ] or weights.unknown
+        if cfg.winFirst and (typ == "elite" or typ == "boss") and hpPct > 0.75 then
+            sc = sc + 20
+        end
+        if cfg.minHpLoss and hpPct < 0.5 and (typ == "elite" or typ == "boss") then
+            sc = sc - 60
+        end
+        if sc > bestScore then
+            bestScore = sc
+            bestPos = pos
+            bestType = typ
+        end
+    end
+
+    local chosenIndex = available[bestPos]
+    fire("ChooseRoom", { index = chosenIndex })
+    log(string.format("Path -> %s (index %s, score %.1f, hp %.0f%%)",
+        bestType, tostring(chosenIndex), bestScore, hpPct * 100))
+end
+
+---------------------------------------------------------------------
+--event choice
+---------------------------------------------------------------------
+local eventHandled = {}
+
+local function handleEvent(s)
+    local ev = s.event or {}
+    local nodeId = tostring(ev.nodeId or "start")
+    local node = (ev.nodes or {})[nodeId]
+    if not node then
+        fire("FinishReward", {})
+        return
+    end
+
+    local key = tostring(s.runId) .. ":" .. tostring(s.floor) .. ":" .. tostring(ev.id)
+    if eventHandled[key] then
+        -- Pilihan sudah dikirim; server menganggap event selesai tapi phase
+        -- belum pindah -- perlu FinishReward untuk keluar.
+        fire("FinishReward", {})
+        log("Event: proceed")
+        return
+    end
+    eventHandled[key] = true
+
+    local best, bestScore = 1, -1
+    for i, ch in ipairs(node.choices or {}) do
+        local sc = 0
+        for _, ef in ipairs(ch.effects or {}) do
+            local kind = string.lower(tostring(ef.effect or ""))
+            local val = num(ef.val, 0)
+            if kind == "damage" or kind == "hp_loss" or kind == "lose_hp" then
+                sc = sc - val * (cfg.minHpLoss and 6 or 2)
+            elseif kind == "gold" or kind == "tix" then
+                sc = sc + math.min(val, 120) * 0.5
+            elseif kind == "random_relic" or kind == "relic" then
+                sc = sc + 90
+            elseif kind == "max_hp" then
+                sc = sc + val * 2.5
+            elseif kind == "heal" then
+                sc = sc + val * 0.8
+            elseif kind == "card" then
+                local cid = string.lower(tostring(ef.card_id or ""))
+                if string.find(cid, "clumsy", 1, true) or string.find(cid, "curse", 1, true) then
+                    sc = sc - 70
+                else
+                    sc = sc + 25
+                end
+            else
+                sc = sc + 5
+            end
+        end
+        local d = string.lower(tostring(ch.desc or ""))
+        if string.find(d, "relic", 1, true) then sc = sc + 15 end
+        if string.find(d, "lose", 1, true) and string.find(d, "hp", 1, true) then
+            sc = sc - (cfg.minHpLoss and 30 or 5)
+        end
+        if sc > bestScore then
+            bestScore = sc
+            best = i
+        end
+    end
+
+    fire("EventOption", { index = best })
+    log("Event option " .. best .. " (score " .. string.format("%.1f", bestScore) .. ")")
+end
+
+---------------------------------------------------------------------
+--reward choice
+---------------------------------------------------------------------
+local function cardPickScore(c)
+    local sc = num(c.rarity, 0) * 25
+    sc = sc + num(c.base_damage, 0) * 2
+    sc = sc + num(c.base_block, 0) * 1.5
+    local d = string.lower(tostring(c.desc or ""))
+    if string.find(d, "draw", 1, true) then sc = sc + 10 end
+    if string.find(d, "energy", 1, true) or string.find(d, "nrg", 1, true) then
+        sc = sc + 18
+    end
+    local id = string.lower(tostring(c.id or ""))
+    if string.find(id, "clumsy", 1, true) or string.find(id, "curse", 1, true) then
+        sc = sc - 500
+    end
+    return sc - num(c.cost, 0) * 3
+end
+
+local function handleReward(s)
+    local rw = s.reward or {}
+
+    if not rw.takenGold and num(rw.gold, 0) > 0 then
+        fire("TakeReward", { rewardType = "gold", index = 1 })
+        log("Ambil " .. tostring(rw.gold) .. " Tix")
+        return
+    end
+
+    if not rw.takenCard and type(rw.cardChoices) == "table" and #rw.cardChoices > 0 then
+        local best, bestScore = 1, -1e9
+        for i, c in ipairs(rw.cardChoices) do
+            local sc = cardPickScore(c)
+            if sc > bestScore then
+                bestScore = sc
+                best = i
+            end
+        end
+        fire("TakeReward", { rewardType = "card", indices = { best } })
+        log("Ambil kartu #" .. best .. " (" .. tostring(rw.cardChoices[best].name or rw.cardChoices[best].id) .. ")")
+        return
+    end
+
+    if not rw.takenRelic and type(rw.remainingRelicChoices) == "table"
+        and #rw.remainingRelicChoices > 0 then
+        fire("TakeReward", { rewardType = "relic", index = 1 })
+        log("Ambil relic")
+        return
+    end
+
+    if not rw.takenGear and type(rw.gearChoices) == "table" and #rw.gearChoices > 0 then
+        fire("TakeReward", { rewardType = "gear", index = 1 })
+        log("Ambil gear")
+        return
+    end
+
+    fire("FinishReward", {})
+    log("Selesai reward")
+end
+
+---------------------------------------------------------------------
+--merchant shop
+---------------------------------------------------------------------
+local function shopItemScore(kind, item)
+    local sc = 0
+    if kind == "relics" then
+        sc = 100
+    elseif kind == "cards" then
+        sc = cardPickScore(item.item or item) + 20
+    elseif kind == "potions" then
+        sc = 45
+    else
+        sc = 30
+    end
+    return sc
+end
+
+local function handleShop(s)
+    local sh = s.shop or {}
+    local gold = num(s.gold, 0)
+    local best = nil
+
+    for _, kind in ipairs({ "relics", "cards", "potions" }) do
+        local list = sh[kind]
+        if type(list) == "table" then
+            for i, it in ipairs(list) do
+                if type(it) == "table" and not it.sold and not it.purchased then
+                    local price = num(it.price or it.currentPrice or it.discountedPrice, 0)
+                    if price > 0 and price <= gold and price <= cfg.maxSpend then
+                        local sc = shopItemScore(kind, it) - price * 0.15
+                        if not best or sc > best.score then
+                            best = { kind = kind, index = i, score = sc, price = price }
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if best then
+        fire("ShopBuy", { kind = best.kind, index = best.index })
+        log(string.format("Beli %s #%d (%d Tix)", best.kind, best.index, best.price))
+    else
+        fire("LeaveShop", {})
+        log("Keluar merchant")
+    end
+end
+
+---------------------------------------------------------------------
+--rest / treasure
+---------------------------------------------------------------------
+local restHandled = {}
+
+local function findRestProceedButton()
+    local roots = { game.Players.LocalPlayer.PlayerGui }
+    local ok, hui = pcall(gethui)
+    if ok and hui then
+        roots[#roots + 1] = hui
+    end
+    for _, root in ipairs(roots) do
+        for _, d in ipairs(root:GetDescendants()) do
+            if d:IsA("TextButton") and d.Name == "RestSiteProceedButton" and d.Visible then
+                return d
+            end
+        end
+    end
+    return nil
+end
+
+local function handleRest(s)
+    local key = tostring(s.runId) .. ":" .. tostring(s.floor)
+    local hpPct = num(s.hp, 1) / math.max(1, num(s.maxHp, 1))
+
+    if not restHandled[key] then
+        restHandled[key] = true
+        if hpPct < cfg.healAt then
+            fire("RestAction", { action = "rest" })
+            log("Rest: heal (HP " .. math.floor(hpPct * 100) .. "%)")
+        else
+            fire("RestAction", { action = "train" })
+            log("Rest: upgrade card")
+        end
+    else
+        local btn = findRestProceedButton()
+        if btn then
+            pcall(function() firesignal(btn.Activated) end)
+            log("Rest: proceed")
+        end
+    end
+end
+
+---------------------------------------------------------------------
+--pending prompt handlers (bisa muncul di tengah battle / rest / event)
+---------------------------------------------------------------------
+
+-- Kartu yang harus dibuang: ambil yang paling rendah nilainya.
+local function sortedByWeakness(cards)
+    local list = {}
+    for i, c in ipairs(cards or {}) do
+        if type(c) == "table" then
+            list[#list + 1] = {
+                index = num(c.index, i),
+                instanceId = tostring(c.instanceId or ""),
+                score = cardPickScore(c.card or c),
+            }
+        end
+    end
+    table.sort(list, function(a, b) return a.score < b.score end)
+    return list
+end
+
+-- s.pendingCardChoice: discard_redraw, focused_blade_discard, kamae_discard,
+-- unsheathe_discard, transform, upgrade, play, copy, ...
+local function handlePendingCardChoice(s)
+    local pc = s.pendingCardChoice
+    if type(pc) ~= "table" and type(s.pendingCardChoices) == "table" then
+        pc = s.pendingCardChoices[1]
+    end
+    if type(pc) ~= "table" then return false end
+
+    local choiceId = tostring(pc.id or "")
+    local kind = string.lower(tostring(pc.kind or ""))
+    local cards = pc.cards or {}
+
+    -- Prompt "remove card" tidak mengirim pc.cards, hanya eligibleDeckIndices.
+    -- Ambil kartu dari deck berdasarkan index tersebut.
+    if #cards == 0 and type(pc.eligibleDeckIndices) == "table" then
+        for _, idx in ipairs(pc.eligibleDeckIndices) do
+            local n = num(idx, 0)
+            local card = (s.deck or {})[n]
+            if type(card) == "table" then
+                cards[#cards + 1] = { index = n, instanceId = tostring(card.instanceId or ""), card }
+                cards[#cards].score = cardPickScore(card)
+            end
+        end
+    end
+
+    if #cards == 0 then
+        if pc.allowFinish == true then
+            fire("ResolveCardChoice", { finish = true, choiceId = choiceId, deckIndices = {} })
+            log("CardChoice: lewati")
+            return true
+        end
+        return false
+    end
+
+    -- Kind yang membuang kartu: buang kartu PALING BURUK.
+    local isRemoval = string.find(kind, "discard", 1, true)
+        or string.find(kind, "exhaust", 1, true)
+        or string.find(kind, "remove", 1, true)
+
+    if isRemoval then
+        local maximum = math.max(1, math.min(#cards,
+            num(pc.remaining or pc.total or pc.maxSelections
+                or (pc.requirement and pc.requirement.maximum), 1)))
+        local weak = sortedByWeakness(cards)
+        local indices = {}
+        for i = 1, math.min(maximum, #weak) do
+            indices[#indices + 1] = weak[i].index
+        end
+        if #indices == 1 and pc.allowFinish ~= true then
+            fire("ResolveCardChoice", { choiceId = choiceId, deckIndex = indices[1] })
+            log("CardChoice: buang deck " .. tostring(indices[1]) .. " (" .. kind .. ")")
+        else
+            fire("ResolveCardChoice", {
+                choiceId = choiceId,
+                deckIndices = indices,
+                finish = pc.allowFinish == true,
+            })
+            log("CardChoice: buang " .. tostring(#indices) .. " kartu (" .. kind .. ")")
+        end
+        return true
+    end
+
+    -- Pilihan satu kartu (transform / upgrade / play / copy): ambil yang terbaik.
+    local weak = sortedByWeakness(cards)
+    local best = weak[#weak]
+    if best then
+        fire("ResolveCardChoice", { choiceId = choiceId, deckIndex = best.index })
+        log("CardChoice: pilih deck " .. tostring(best.index) .. " (" .. kind .. ")")
+    end
+    return true
+end
+
+-- s.battle.pendingCardRequirement: kartu yang diminta efek (mis. buang kartu)
+local function handleCardRequirement(s)
+    local b = s.battle or {}
+    local req = b.pendingCardRequirement
+    if type(req) ~= "table" then return false end
+
+    local eligible = req.eligibleInstanceIds or {}
+    local maximum = math.max(1, num(req.requirement and req.requirement.maximum, 1))
+    local scoreOf = {}
+    for _, c in ipairs(b.hand or {}) do
+        scoreOf[tostring(c.instanceId)] = cardPickScore(c)
+    end
+
+    local order = {}
+    for _, id in ipairs(eligible) do
+        local key = tostring(id)
+        order[#order + 1] = { id = key, score = scoreOf[key] or -999 }
+    end
+    table.sort(order, function(a, b2) return a.score < b2.score end)
+
+    local picks = {}
+    for i = 1, math.min(maximum, #order) do
+        picks[#picks + 1] = order[i].id
+    end
+
+    fire("ResolveCardRequirement", {
+        requirementId = tostring(req.requirementId or ""),
+        sourceActionId = tostring(req.clientActionId or req.sourceActionId or ""),
+        cardInstanceId = tostring(req.cardInstanceId or (req.card and req.card.instanceId) or ""),
+        discardInstanceIds = picks,
+    })
+    log("Requirement: serahkan " .. tostring(#picks) .. " kartu")
+    return true
+end
+
+-- s.battle.consumableCardChoice: pilih kartu dari potion/efek (generate_hand, pile, dll)
+local function handleConsumableCardChoice(s)
+    local b = s.battle or {}
+    local ch = b.consumableCardChoice
+    if type(ch) ~= "table" then return false end
+
+    local refs = ch.refs or ch.choices or {}
+    local option = 1
+    local bestScore = -1e9
+    for i, r in ipairs(refs) do
+        local card = type(r) == "table" and r or { id = tostring(r) }
+        local sc = cardPickScore(card)
+        if sc > bestScore then
+            bestScore = sc
+            option = i
+        end
+    end
+
+    fire("ResolveCardChoice", {
+        choiceId = tostring(ch.id or ""),
+        deckIndex = option,
+    })
+    log("Consumable choice: opsi " .. tostring(option) .. " (" .. tostring(ch.kind or "") .. ")")
+    return true
+end
+
+-- s.pendingHackChoice: pilihan "hack" (1x1x1x1_hack, wild_shape, attune_affinity, ...)
+local function handleHackChoice(s)
+    local hc = s.pendingHackChoice
+    if type(hc) ~= "table" then return false end
+
+    local options = hc.options or hc.choices or {}
+    local option = 1
+    local bestScore = -1e9
+    for i, o in ipairs(options) do
+        local sc = type(o) == "table" and cardPickScore(o) or 0
+        if sc > bestScore then
+            bestScore = sc
+            option = i
+        end
+    end
+
+    fire("ResolveHackChoice", {
+        choiceId = tostring(hc.id or ""),
+        optionIndex = option,
+    })
+    log("Hack choice: opsi " .. tostring(option))
+    return true
+end
+
+---------------------------------------------------------------------
+--main loop
+---------------------------------------------------------------------
+log("RENPŌ Smart Auto siap. Tekan P atau toggel Master Auto.")
+
+while not getgenv().RENPO_SMART_STOP do
+    if cfg.enabled then
+        local ok, s = pcall(getState)
+        if ok and type(s) == "table" then
+            -- Prompt yang muncul di tengah aksi harus dijawab lebih dulu,
+            -- kalau tidak game akan macet menunggu jawaban.
+            local handled = false
+            if cfg.requirement then handled = handleCardRequirement(s) end
+            if not handled and cfg.cardChoice then handled = handlePendingCardChoice(s) end
+            if not handled and cfg.cardChoice then handled = handleConsumableCardChoice(s) end
+            if not handled and cfg.hackChoice then handled = handleHackChoice(s) end
+
+            if not handled then
+            local phase = tostring(s.runLifecycle and s.runLifecycle.phase or s.mode or "")
+            local mode = tostring(s.mode or "")
+
+            if mode == "battle" or phase == "battle" then
+                if cfg.battle then handleBattle(s) end
+            elseif mode == "map" or phase == "map" then
+                if cfg.map and (s.map or {}).available and #((s.map or {}).available or {}) > 0 then
+                    handleMap(s)
+                end
+            elseif mode == "event" or phase == "event" then
+                if cfg.event then handleEvent(s) end
+            elseif mode == "reward" or phase == "reward" then
+                if cfg.reward then handleReward(s) end
+            elseif mode == "shop" or phase == "shop" then
+                if cfg.shop then handleShop(s) end
+            elseif mode == "rest" or phase == "rest" then
+                if cfg.rest then handleRest(s) end
+            elseif mode == "treasure" or phase == "treasure" then
+                if cfg.treasure then fire("OpenTreasure", {}) log("Buka treasure") end
+            end
+            end
+        end
+    end
+    task.wait(cfg.poll)
+end
+
+
