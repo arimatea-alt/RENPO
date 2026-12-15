@@ -1243,9 +1243,13 @@ local function handleBattle(s)
     local attackNeedBlock = math.max(0, incomingAttack - num(b.playerBlock, 0))
     local lethalAttack = attackNeedBlock >= myHp and myHp > 0
     local weakTarget, largestUnweakenedThreat = nil, 0
+    local threatTarget, largestThreat = nil, 0
     for _, x in ipairs(enemies) do
         local status = type(x.e.status) == "table" and x.e.status or {}
         local threat = attackThreatOf(x.e)
+        if threat > largestThreat then
+            threatTarget, largestThreat = x.i, threat
+        end
         if threat > largestUnweakenedThreat and stAmount(status, "weak") <= 0 then
             weakTarget = x.i
             largestUnweakenedThreat = threat
@@ -1295,7 +1299,14 @@ local function handleBattle(s)
                     num(effects.gain_block, 0),
                     num(effects.block, 0)
                 )
-                local isDefense = blockAmount > 0 or id == "def_potion"
+                local appliesEnemyWeak = num(effects.apply_weak, 0) > 0
+                    and weakTarget ~= nil
+                    or num(effects.all_enemies_apply_weak, 0) > 0
+                        and weakTarget ~= nil
+                local reducesEnemyAttacks = num(effects.all_enemies_strength_down_turn, 0) > 0
+                    or num(effects.apply_shrink, 0) > 0 and threatTarget ~= nil
+                local isDefense = blockAmount > 0 or appliesEnemyWeak or reducesEnemyAttacks
+                    or id == "def_potion"
                     or id == "shield_potion" or string.find(id, "def", 1, true)
                     or string.find(desc, "block", 1, true)
                     or string.find(desc, "guard", 1, true)
@@ -1303,7 +1314,10 @@ local function handleBattle(s)
                     if fire("UseConsumable", {
                         consumableId = item.id,
                         inventoryIndex = item.inventoryIndex,
-                        targetIndex = 1,
+                        targetIndex = (num(effects.apply_shrink, 0) > 0
+                            or (num(effects.apply_weak, 0) > 0
+                                and num(effects.all_enemies_apply_weak, 0) <= 0))
+                            and (weakTarget or threatTarget or 1) or 1,
                     }) then
                         log(string.format("Pakai defense potion %s (kurang block %d)",
                             tostring(item.id), uncoveredAttack))
@@ -1320,13 +1334,28 @@ local function handleBattle(s)
                 local id = string.lower(tostring(item.id))
                 local desc = string.lower(tostring(item.desc or item.description or item.name or id))
                 local effects = type(item.effects) == "table" and item.effects or {}
-                local damage = num(effects.all_enemy_damage, 0) + num(effects.consumable_damage, 0)
-                    + num(effects.everyone_damage, 0)
+                -- `everyone_damage` includes the user/party (e.g. Wild Potion),
+                -- unlike all_enemy_damage. Never treat it as safe offense.
+                local damage = num(effects.all_enemy_damage, 0)
+                    + num(effects.consumable_damage, 0)
+                local combatUtility = num(effects.gain_energy, 0) > 0
+                    or num(effects.draw_cards, 0) > 0
+                    or num(effects.extra_turn, 0) > 0
+                    or num(effects.choose_hand_card_type, -1) >= 0
+                    or num(effects.add_hand_card_count, 0) > 0
+                    or num(effects.apply_burn, 0) > 0
+                    or num(effects.all_enemies_apply_weak, 0) > 0
+                    or num(effects.all_enemies_apply_vulnerable, 0) > 0
+                    or num(effects.all_enemies_strength_down_turn, 0) > 0
                 local isOffense = damage > 0 or num(effects.gain_strength, 0) > 0
-                    or num(effects.apply_vulnerable, 0) > 0 or id == "atk_potion"
+                    or num(effects.apply_vulnerable, 0) > 0
+                    or num(effects.apply_burn, 0) > 0
+                    or combatUtility or id == "atk_potion"
                     or id == "bundle_of_tnt" or string.find(desc, "damage", 1, true)
                     or string.find(desc, "strength", 1, true)
-                if isOffense and fire("UseConsumable", {
+                local harmsEveryone = num(effects.everyone_damage, 0) > 0 or id == "wild_potion"
+                if isOffense and not harmsEveryone and item.event_only ~= true
+                    and fire("UseConsumable", {
                     consumableId = item.id,
                     inventoryIndex = item.inventoryIndex,
                     targetIndex = 1,
