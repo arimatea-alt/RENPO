@@ -4,7 +4,10 @@
   Semua aksi tetap lewat remote resmi game + stamp ActionPayloadControls.
 ]]
 
-getgenv().RENPO_SURVIVOR_STOP = false
+local genv = getgenv()
+genv.__RENPO_SURVIVOR_GENERATION = (genv.__RENPO_SURVIVOR_GENERATION or 0) + 1
+local thisGeneration = genv.__RENPO_SURVIVOR_GENERATION
+genv.RENPO_SURVIVOR_STOP = false
 
 -- Bersihkan window lama kalau script dijalankan ulang
 local function purgeOldWindows()
@@ -45,7 +48,7 @@ local cfg = {
     minHpLoss = true,
     delay = 0.35,
     poll = 0.55,
-    healAt = 0.65,
+    healAt = 0.80,
     dmgW = 3.2,
     blkW = 6,
     killW = 150,
@@ -61,7 +64,74 @@ local cfg = {
     cardChoice = true,
     requirement = true,
     hackChoice = true,
+    statsOverlay = false,
 }
+
+-- Drawing objects are executor handles rather than Instances; explicitly
+-- remove handles left by an earlier run before creating this overlay.
+local oldStatsOverlay = genv.__RENPO_SURVIVOR_STATS_OVERLAY
+if type(oldStatsOverlay) == "table" then
+    for _, object in ipairs(oldStatsOverlay) do
+        pcall(function() object:Remove() end)
+    end
+end
+local statsOverlayObjects = {}
+local statsOverlayConnections = {}
+local overlayPosition = Vector2.new(24, 145)
+local overlayDragging = false
+local overlayDragOffset = Vector2.new(0, 0)
+local renderStatsOverlay
+
+if Drawing and type(Drawing.new) == "function" then
+    local function makeDrawing(kind, props)
+        local ok, object = pcall(function() return Drawing.new(kind) end)
+        if ok and object then
+            for key, value in pairs(props) do
+                pcall(function() object[key] = value end)
+            end
+            object.Visible = false
+            statsOverlayObjects[#statsOverlayObjects + 1] = object
+            return object
+        end
+    end
+    makeDrawing("Square", {
+        Position = overlayPosition, Size = Vector2.new(385, 290),
+        Color = Color3.fromRGB(21, 28, 43), Filled = true, Transparency = 0.88,
+    })
+    makeDrawing("Square", {
+        Position = overlayPosition, Size = Vector2.new(385, 3),
+        Color = Color3.fromRGB(56, 189, 248), Filled = true, Transparency = 1,
+    })
+    for i = 1, 12 do
+        makeDrawing("Text", {
+            Text = "", Position = overlayPosition + Vector2.new(14, 12 + (i - 1) * 21),
+            Size = i == 1 and 17 or 14,
+            Color = i == 1 and Color3.fromRGB(125, 211, 252) or Color3.fromRGB(229, 236, 247),
+            Outline = true,
+        })
+    end
+end
+genv.__RENPO_SURVIVOR_STATS_OVERLAY = statsOverlayObjects
+
+local function setStatsOverlayVisible(visible)
+    for _, object in ipairs(statsOverlayObjects) do
+        pcall(function() object.Visible = visible end)
+    end
+end
+
+local function cleanupStatsOverlay()
+    setStatsOverlayVisible(false)
+    for _, connection in ipairs(statsOverlayConnections) do
+        pcall(function() connection:Disconnect() end)
+    end
+    table.clear(statsOverlayConnections)
+    for _, object in ipairs(statsOverlayObjects) do
+        pcall(function() object:Remove() end)
+    end
+    if genv.__RENPO_SURVIVOR_STATS_OVERLAY == statsOverlayObjects then
+        genv.__RENPO_SURVIVOR_STATS_OVERLAY = nil
+    end
+end
 
 getgenv().RENPO_SURVIVOR_ENABLE = function(v)
     cfg.enabled = v
@@ -79,6 +149,59 @@ end
 local Players = game:GetService("Players")
 local LocalPlayer = Players.LocalPlayer
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+local GuiService = game:GetService("GuiService")
+
+local function mouseViewportPosition()
+    local mouse = UserInputService:GetMouseLocation()
+    local inset = GuiService:GetGuiInset()
+    return Vector2.new(mouse.X - inset.X, mouse.Y - inset.Y)
+end
+
+local function moveStatsOverlay(position)
+    local viewport = workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize
+        or Vector2.new(1920, 1080)
+    overlayPosition = Vector2.new(
+        math.max(0, math.min(position.X, viewport.X - 385)),
+        math.max(0, math.min(position.Y, viewport.Y - 290))
+    )
+    for index, object in ipairs(statsOverlayObjects) do
+        pcall(function()
+            if index == 1 or index == 2 then
+                object.Position = overlayPosition
+            else
+                object.Position = overlayPosition + Vector2.new(14, 12 + (index - 3) * 21)
+            end
+        end)
+    end
+end
+
+do
+    local began = UserInputService.InputBegan:Connect(function(input, processed)
+        if processed or not cfg.statsOverlay then return end
+        if input.UserInputType == Enum.UserInputType.MouseButton1 then
+            local mouse = mouseViewportPosition()
+            if mouse.X >= overlayPosition.X and mouse.X <= overlayPosition.X + 385
+                and mouse.Y >= overlayPosition.Y and mouse.Y <= overlayPosition.Y + 38 then
+                overlayDragging = true
+                overlayDragOffset = mouse - overlayPosition
+            end
+        end
+    end)
+    local changed = UserInputService.InputChanged:Connect(function(input)
+        if overlayDragging and input.UserInputType == Enum.UserInputType.MouseMovement then
+            moveStatsOverlay(mouseViewportPosition() - overlayDragOffset)
+        end
+    end)
+    local ended = UserInputService.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 then
+            overlayDragging = false
+        end
+    end)
+    statsOverlayConnections[#statsOverlayConnections + 1] = began
+    statsOverlayConnections[#statsOverlayConnections + 1] = changed
+    statsOverlayConnections[#statsOverlayConnections + 1] = ended
+end
 
 local Prax = ReplicatedStorage:WaitForChild("PraxDeckbuilder")
 local Remotes = Prax:WaitForChild("Remotes")
@@ -86,12 +209,14 @@ local GetState = Remotes:WaitForChild("GetState")
 local Action = Remotes:WaitForChild("Action")
 local APC = require(LocalPlayer.PlayerScripts:WaitForChild("ActionPayloadControls"))
 local StatusCatalog = require(Prax:WaitForChild("Shared"):WaitForChild("StatusCatalog"))
+local EventChoiceRisk = require(Prax:WaitForChild("Shared"):WaitForChild("EventChoiceRisk"))
 
 local seq = 0
 local lastAction = 0
 local lastWaveEnd = 0
 local lastPlay = {}
 local lastEndTurn = 0
+local lastActionByKey = {}
 
 local function getState()
     local ok, st = pcall(function()
@@ -168,6 +293,20 @@ subsystem("Auto Discard / Card Choice", "cardChoice", "AutoCardChoice")
 subsystem("Auto Card Requirement", "requirement", "AutoRequirement")
 subsystem("Auto Hack Choice", "hackChoice", "AutoHack")
 
+Main:CreateToggle({
+    name = "Stats Overlay",
+    description = "Tampilkan HP, incoming damage, musuh, energi, dan ringkasan hand di layar",
+    value = false,
+    flag = "StatsOverlay",
+    callback = function(v)
+        cfg.statsOverlay = v
+        setStatsOverlayVisible(v and #statsOverlayObjects > 0)
+        if v and #statsOverlayObjects == 0 then
+            log("Stats Overlay tidak tersedia: Drawing API tidak berhasil dibuat")
+        end
+    end,
+})
+
 Main:CreateButton({
     name = "Log current state",
     callback = function()
@@ -181,12 +320,24 @@ Main:CreateButton({
 })
 
 Main:CreateButton({
-    name = "Stop & Close",
+    name = "Unload / Stop Everything",
+    description = "Matikan semua otomatisasi, batalkan aksi tertunda, dan tutup UI",
     callback = function()
-        getgenv().RENPO_SURVIVOR_STOP = true
-        cfg.enabled = false
-        pcall(function() Window:Destroy() end)
-        log("Survivor Smart dimatikan.")
+        -- Invalidate every loop/action from this generation before closing UI.
+        genv.RENPO_SURVIVOR_STOP = true
+        genv.__RENPO_SURVIVOR_GENERATION =
+            (genv.__RENPO_SURVIVOR_GENERATION or 0) + 1
+
+        for key, value in pairs(cfg) do
+            if type(value) == "boolean" then cfg[key] = false end
+        end
+        genv.RENPO_SURVIVOR_ENABLE = nil
+
+        pcall(function()
+            if masterToggle then masterToggle:Set(false) end
+        end)
+        cleanupStatsOverlay()
+        pcall(function() Window:Unload() end)
     end,
 })
 
@@ -210,9 +361,9 @@ Tune:CreateSlider({
 
 Tune:CreateSlider({
     name = "Heal below HP %",
-    description = "Rest Site heal kalau HP di bawah ini",
+    description = "Gunakan heal/potion saat HP sama dengan atau di bawah persentase ini",
     range = { 0.2, 0.95 },
-    value = 0.65,
+    value = 0.80,
     flag = "HealAt",
     callback = function(v) cfg.healAt = v end,
 })
@@ -229,28 +380,86 @@ Tune:CreateSlider({
 ---------------------------------------------------------------------
 -- Action sender
 ---------------------------------------------------------------------
-local function fire(name, payload)
-    payload = payload or {}
-    seq = seq + 1
-    payload.clientActionId = table.concat({
-        "smart", tostring(LocalPlayer.UserId), tostring(seq), tostring(name),
-    }, ":")
+local function stableValue(value, depth)
+    local kind = type(value)
+    if kind ~= "table" then
+        return kind .. ":" .. tostring(value)
+    end
+    if depth >= 4 then
+        return "table"
+    end
 
-    local st = getState()
-    if not st then
+    local keys = {}
+    for key in pairs(value) do
+        keys[#keys + 1] = key
+    end
+    table.sort(keys, function(a, b)
+        return tostring(a) < tostring(b)
+    end)
+
+    local parts = {}
+    for _, key in ipairs(keys) do
+        parts[#parts + 1] = stableValue(key, depth + 1)
+            .. "=" .. stableValue(value[key], depth + 1)
+    end
+    return "{" .. table.concat(parts, ",") .. "}"
+end
+
+local function fire(name, payload)
+    if genv.RENPO_SURVIVOR_STOP == true
+        or genv.__RENPO_SURVIVOR_GENERATION ~= thisGeneration then
         return false
     end
-    local stamped = pcall(function()
-        APC.Stamp(name, payload, st, { party = true, route = true })
-    end)
-    if not stamped then
-        log("Gagal stamp payload " .. tostring(name) .. "; aksi dibatalkan")
+    payload = payload or {}
+    local st = getState()
+    if not st or genv.RENPO_SURVIVOR_STOP == true
+        or genv.__RENPO_SURVIVOR_GENERATION ~= thisGeneration then
+        return false
+    end
+
+    -- State polling can lag behind an accepted action. Do not resend an
+    -- identical command every poll; allow a retry after the short ack window
+    -- or immediately when the authoritative revision changes.
+    local key = tostring(name) .. "|" .. stableValue(payload, 0)
+    local previous = lastActionByKey[key]
+    local revision = tostring(st.serverRevision or
+        (st.runLifecycle and st.runLifecycle.commandRevision) or "?")
+    if previous and previous.revision == revision
+        and os.clock() - previous.at < math.max(1.5, cfg.poll * 2.5) then
         return false
     end
 
     local waitLeft = cfg.delay - (os.clock() - lastAction)
     if waitLeft > 0 then
         task.wait(waitLeft)
+    end
+    -- Unload may be pressed while this action waits for its configured delay.
+    -- Re-check before sending anything to the server.
+    if genv.RENPO_SURVIVOR_STOP == true
+        or genv.__RENPO_SURVIVOR_GENERATION ~= thisGeneration then
+        return false
+    end
+    -- The action may become stale while waiting. Abort so the next poll can
+    -- recompute indices and targets against a fresh state.
+    local freshState = getState()
+    if not freshState or genv.RENPO_SURVIVOR_STOP == true
+        or genv.__RENPO_SURVIVOR_GENERATION ~= thisGeneration then
+        return false
+    end
+    local freshRevision = tostring(freshState.serverRevision or
+        (freshState.runLifecycle and freshState.runLifecycle.commandRevision) or "?")
+    if freshRevision ~= revision then return false end
+
+    seq = seq + 1
+    payload.clientActionId = table.concat({
+        "smart", tostring(LocalPlayer.UserId), tostring(seq), tostring(name),
+    }, ":")
+    local stamped = pcall(function()
+        APC.Stamp(name, payload, freshState, { party = true, route = true })
+    end)
+    if not stamped then
+        log("Gagal stamp payload " .. tostring(name) .. "; aksi dibatalkan")
+        return false
     end
     lastAction = os.clock()
 
@@ -259,6 +468,16 @@ local function fire(name, payload)
     end)
     if not ok then
         log("Gagal kirim aksi " .. tostring(name))
+    else
+        lastActionByKey[key] = { revision = revision, at = os.clock() }
+        if seq % 64 == 0 then
+            local now = os.clock()
+            for actionKey, previousAction in pairs(lastActionByKey) do
+                if now - previousAction.at > 60 then
+                    lastActionByKey[actionKey] = nil
+                end
+            end
+        end
     end
     return ok
 end
@@ -369,6 +588,8 @@ end
 
 local function isCurseCard(c)
     if type(c) ~= "table" then return false end
+    local id = string.lower(tostring(c.id or c.definition_id or ""))
+    if string.find(id, "curse", 1, true) then return true end
     if string.lower(tostring(c.typeName or "")) == "curse"
         or string.lower(tostring(c.rarityName or "")) == "curse"
         or c.counts_as_curse == true then
@@ -390,6 +611,33 @@ local function isAttackCard(c)
     return false
 end
 
+local function isBurnCard(c)
+    local id = string.lower(tostring(c.id or c.definition_id or ""))
+    local desc = string.lower(tostring(c.desc or c.printed_desc or ""))
+    if string.find(id, "burn", 1, true) or string.find(desc, "burn", 1, true) then
+        return true
+    end
+    local function appliesBurn(outcome)
+        local given = type(outcome) == "table"
+            and type(outcome.statusGiven) == "table" and outcome.statusGiven or {}
+        for statusId, amount in pairs(given) do
+            if string.lower(tostring(statusId)) == "burn" and num(amount, 0) > 0 then
+                return true
+            end
+        end
+        return false
+    end
+    if appliesBurn(c.outcome) then return true end
+    for _, outcome in pairs(type(c.outcomeByTarget) == "table" and c.outcomeByTarget or {}) do
+        if appliesBurn(outcome) then return true end
+    end
+    return false
+end
+
+local function cardId(c)
+    return string.lower(tostring(c.id or c.definition_id or c.name or ""))
+end
+
 local function threatOf(e)
     local it = type(e.intent) == "table" and e.intent or {}
     local ty = string.lower(tostring(it.type or ""))
@@ -401,6 +649,19 @@ local function threatOf(e)
             + num(it.bonus, 0)
     end
     return 0
+end
+
+local function attackThreatOf(e)
+    local intent = type(e.intent) == "table" and e.intent or {}
+    local hits = intent.previewHitDamages
+    if type(hits) == "table" then
+        local total = 0
+        for _, hit in ipairs(hits) do
+            total = total + math.max(0, num(type(hit) == "table" and (hit.damage or hit.val) or hit, 0))
+        end
+        return total
+    end
+    return threatOf(e)
 end
 
 -- Server sudah menghitung HP yang PASTI hilang setelah block/status/poison.
@@ -422,6 +683,115 @@ local function authoritativeIncoming(b)
         end
     end
     return math.max(0, total - num(b.playerBlock, 0))
+end
+
+renderStatsOverlay = function(s)
+    if not cfg.statsOverlay or #statsOverlayObjects == 0 then return end
+
+    local battle = type(s.battle) == "table" and s.battle or {}
+    local playerStatus = type(s.status) == "table" and s.status
+        or (type(battle.playerStatus) == "table" and battle.playerStatus or {})
+    local hp, maxHp = num(s.hp, 0), num(s.maxHp, 0)
+    local enemies, enemyStatuses, potions = {}, {}, {}
+    local hand = type(battle.hand) == "table" and battle.hand or {}
+    local attackCount, burnCount, defenseCount = 0, 0, 0
+
+    for _, enemy in ipairs(battle.enemies or {}) do
+        if not enemy.dead and num(enemy.hp, 0) > 0 then
+            local name = tostring(enemy.name or enemy.id or enemy.enemyId or "Enemy")
+            enemies[#enemies + 1] = string.format("%s %d/%dHP B%d I%d",
+                name, num(enemy.hp, 0), num(enemy.maxHp, 0), num(enemy.block, 0), attackThreatOf(enemy))
+            local statuses = type(enemy.status) == "table" and enemy.status or {}
+            local parts = {}
+            for _, key in ipairs({"burn", "poison", "weak", "vulnerable", "strength"}) do
+                local amount = num(statuses[key], 0)
+                if amount > 0 then parts[#parts + 1] = key .. ":" .. tostring(amount) end
+            end
+            if #parts > 0 then
+                enemyStatuses[#enemyStatuses + 1] = name .. " " .. table.concat(parts, " ")
+            end
+        end
+    end
+
+    for _, card in ipairs(hand) do
+        if isAttackCard(card) then attackCount += 1 end
+        if isBurnCard(card) then burnCount += 1 end
+        local outcome = type(card.outcome) == "table" and card.outcome or {}
+        local block = num(outcome.block, num(card.base_block, 0))
+        if block > 0 then defenseCount += 1 end
+    end
+
+    local lifecycle = type(s.runLifecycle) == "table" and s.runLifecycle or {}
+    local map = type(s.map) == "table" and s.map or {}
+    local phase = tostring(lifecycle.phase or s.mode or "?")
+    local isBattle = s.mode == "battle" or phase == "battle"
+    local netDamage = isBattle and authoritativeIncoming(battle) or 0
+    local attackDamage = 0
+    for _, enemy in ipairs(battle.enemies or {}) do
+        if not enemy.dead and num(enemy.hp, 0) > 0 then
+            attackDamage += attackThreatOf(enemy)
+        end
+    end
+    local enemyText = #enemies > 0 and table.concat(enemies, " | ") or "none"
+    if #enemyText > 68 then enemyText = string.sub(enemyText, 1, 65) .. "..." end
+    local statusText = #enemyStatuses > 0 and table.concat(enemyStatuses, " | ") or "none"
+    if #statusText > 68 then statusText = string.sub(statusText, 1, 65) .. "..." end
+    local gear = type(s.inventoryGear) == "table" and s.inventoryGear or {}
+    for _, item in ipairs(gear) do
+        if type(item) == "table" then
+            potions[#potions + 1] = tostring(item.name or item.id or "item")
+        end
+    end
+    local playerStatusText = {}
+    for key, value in pairs(playerStatus) do
+        if num(value, 0) > 0 then
+            playerStatusText[#playerStatusText + 1] = tostring(key) .. ":" .. tostring(value)
+        end
+    end
+    table.sort(playerStatusText)
+    local drawPile = type(battle.drawPile) == "table" and #battle.drawPile or num(battle.drawPileCount, 0)
+    local discardPile = type(battle.discardPile) == "table" and #battle.discardPile or num(battle.discardPileCount, 0)
+
+    local lines = {
+        "RENPO  |  LIVE RUN DASHBOARD",
+        string.format("Phase: %s  Floor: %s  Gold: %s  Revision: %s",
+            phase, tostring(s.floor or map.floor or "?"), tostring(s.gold or 0),
+            tostring(s.serverRevision or "?")),
+        string.format("HP: %d / %d  (%.0f%%)", hp, maxHp, hp / math.max(1, maxHp) * 100),
+        "Player status: " .. (#playerStatusText > 0 and table.concat(playerStatusText, " ") or "none"),
+        string.format("Energy: %s  Block: %s  Incoming attack: %d",
+            tostring(battle.energy or "—"), tostring(battle.playerBlock or 0), attackDamage),
+        string.format("Upcoming HP loss: %d net  |  Status tick: %d",
+            netDamage, num(battle.playerPendingStatusDamage, 0) + num(battle.playerPendingPoisonDamage, 0)),
+        "Enemies (HP/max, block, intent): " .. enemyText,
+        "Enemy status: " .. statusText,
+        string.format("Hand %d  |  Attack %d  Burn %d  Defense %d",
+            #hand, attackCount, burnCount, defenseCount),
+        string.format("Deck piles: draw %d  |  discard %d",
+            drawPile, discardPile),
+        "Consumables: " .. (#potions > 0 and table.concat(potions, ", ") or "none"),
+        string.format("Player block needed: %d  |  status entries: %d",
+            math.max(0, netDamage), #playerStatusText),
+    }
+
+    for i, object in ipairs(statsOverlayObjects) do
+        pcall(function()
+            object.Visible = true
+            if i >= 3 then
+                local lineIndex = i - 2
+                local text = lines[lineIndex] or ""
+                if #text > 50 then text = string.sub(text, 1, 47) .. "..." end
+                object.Text = text
+                object.Color = lineIndex == 1
+                    and Color3.fromRGB(125, 211, 252)
+                    or (lineIndex == 6 and netDamage >= hp and hp > 0)
+                    and Color3.fromRGB(255, 111, 111)
+                    or (lineIndex == 5 and attackDamage > 0)
+                        and Color3.fromRGB(253, 186, 116)
+                        or Color3.fromRGB(229, 236, 247)
+            end
+        end)
+    end
 end
 
 local function effectiveDamage(dmg, hits, targetBlock)
@@ -523,6 +893,18 @@ local function cardTargetScore(c, b, s, enemies, incoming, needBlock, lethal, t)
         local chosen = enemies[1]
         for _, x in ipairs(enemies) do if x.i == t then chosen = x end end
         valueTarget(chosen)
+        -- The General (monolith) powers The Overseer (King Tower). Kill the
+        -- support first; ordinary damage scoring otherwise tends to focus
+        -- the much larger boss HP pool and leaves the support attacks online.
+        if string.lower(tostring(chosen.e.id or chosen.e.enemyId or "")) == "monolith" then
+            for _, x in ipairs(enemies) do
+                local id = string.lower(tostring(x.e.id or x.e.enemyId or ""))
+                if id == "king_tower" then
+                    score = score + 240
+                    break
+                end
+            end
+        end
     end
 
     -- Block hanya berharga kalau ada incoming yang perlu ditahan.
@@ -589,6 +971,174 @@ local function cardTargetScore(c, b, s, enemies, incoming, needBlock, lethal, t)
     return score / (1 + cost * 0.3)
 end
 
+local function cardBlockPotential(c)
+    local best = 0
+    local outcome = type(c.outcome) == "table" and c.outcome or {}
+    if outcome.available ~= false then
+        best = math.max(best, num(outcome.block, 0))
+    end
+    local byTarget = type(c.outcomeByTarget) == "table" and c.outcomeByTarget or {}
+    for _, targetOutcome in pairs(byTarget) do
+        if type(targetOutcome) == "table" and targetOutcome.available ~= false then
+            best = math.max(best, num(targetOutcome.block, 0))
+        end
+    end
+    return best
+end
+
+local function cardPreferenceRank(c)
+    local block = math.max(num(c.base_block, num(c.baseBlock, 0)),
+        cardBlockPotential(c))
+    if block > 0 then return 1 end
+    if isBurnCard(c) then return 2 end
+    if isAttackCard(c) then return 3 end
+    return 4
+end
+
+-- A pure block card is wasted when no enemy has an incoming attack. Preserve
+-- block cards that also provide an actual rider effect such as Weak or draw.
+local function hasUsefulNonBlockEffect(c)
+    local function useful(o)
+        if type(o) ~= "table" then return false end
+        if num(o.hpDamage or o.damageTotal or o.damage, 0) > 0
+            or num(o.draw, 0) > 0 or num(o.cardsDrawn, 0) > 0
+            or num(o.heal, 0) > 0 or num(o.energy, 0) > 0
+            or num(o.energyGain, 0) > 0 then
+            return true
+        end
+        if type(o.statusGiven) == "table" then
+            for statusId, amount in pairs(o.statusGiven) do
+                if statusValueForTarget(statusId, amount) > 0 then
+                    return true
+                end
+            end
+        end
+        return false
+    end
+
+    if useful(c.outcome) then return true end
+    for _, o in pairs(type(c.outcomeByTarget) == "table" and c.outcomeByTarget or {}) do
+        if useful(o) then return true end
+    end
+    local desc = string.lower(tostring(c.desc or c.printed_desc or ""))
+    for _, word in ipairs({"weak", "vulnerable", "poison", "draw", "heal",
+        "energy", "strength"}) do
+        if string.find(desc, word, 1, true) then return true end
+    end
+    return false
+end
+
+local function untargetedBlockPotential(c)
+    local best = cardBlockPotential(c)
+    local outcome = type(c.outcome) == "table" and c.outcome or {}
+    best = math.max(best, num(outcome.block, 0))
+    local byTarget = type(c.outcomeByTarget) == "table" and c.outcomeByTarget or {}
+    for _, targetOutcome in pairs(byTarget) do
+        if type(targetOutcome) == "table" then
+            best = math.max(best, num(targetOutcome.block, 0))
+        end
+    end
+    return best
+end
+
+local function weakAmountForTarget(c, targetIndex)
+    local byTarget = type(c.outcomeByTarget) == "table" and c.outcomeByTarget or nil
+    local outcome = (byTarget and (byTarget[tostring(targetIndex)] or byTarget[targetIndex]))
+        or c.outcome
+    if type(outcome) ~= "table" or outcome.available == false
+        or type(outcome.statusGiven) ~= "table" then
+        return 0
+    end
+    for statusId, amount in pairs(outcome.statusGiven) do
+        if string.lower(tostring(statusId)) == "weak" then
+            return math.max(0, num(amount, 0))
+        end
+    end
+    return 0
+end
+
+local function burnAmountForTarget(c, targetIndex)
+    local byTarget = type(c.outcomeByTarget) == "table" and c.outcomeByTarget or nil
+    local outcome = (byTarget and (byTarget[tostring(targetIndex)] or byTarget[targetIndex]))
+        or c.outcome
+    local given = type(outcome) == "table" and type(outcome.statusGiven) == "table"
+        and outcome.statusGiven or {}
+    for statusId, amount in pairs(given) do
+        if string.lower(tostring(statusId)) == "burn" then
+            return math.max(0, num(amount, 0))
+        end
+    end
+    return 0
+end
+
+local function playDefenseWithoutTarget(s, b)
+    local best, bestScore
+    local waiting = false
+    for i, c in ipairs(b.hand or {}) do
+        if type(c) == "table" and c.canPlay ~= false
+            and num(c.cost, 0) <= num(b.energy, 0) and untargetedBlockPotential(c) > 0 then
+            local key = tostring(c.instanceId or (tostring(c.id or "card") .. ":" .. tostring(i)))
+            local recent = lastPlay[key]
+            local coolingDown = type(recent) == "table"
+                and recent.revision == s.serverRevision
+                and os.clock() - recent.at < 1.25
+            if coolingDown then
+                waiting = true
+            else
+                local score = untargetedBlockPotential(c)
+                    / (1 + math.max(0, num(c.cost, 0)) * 0.3)
+                if not best or score > bestScore then
+                    best = { i = i, c = c, key = key, score = score }
+                    bestScore = score
+                end
+            end
+        end
+    end
+
+    if best then
+        local handIndex = num(best.c.index, best.i)
+        local indexedCard = (b.hand or {})[handIndex]
+        if not indexedCard
+            or tostring(indexedCard.instanceId or "") ~= tostring(best.c.instanceId or "") then
+            handIndex = best.i
+        end
+        local payload = { handIndex = handIndex }
+        if best.c.instanceId ~= nil then
+            payload.cardInstanceId = best.c.instanceId
+        end
+        if fire("PlayCard", payload) then
+            lastPlay[best.key] = { revision = s.serverRevision, at = os.clock() }
+            log(string.format("Play defense %s tanpa target (musuh sementara tidak bisa ditarget)",
+                tostring(best.c.name or best.c.id or "?")))
+        end
+        return true
+    end
+    return waiting
+end
+
+local function hasAttackTargetPreview(c, enemies)
+    local byTarget = type(c.outcomeByTarget) == "table" and c.outcomeByTarget or nil
+    for _, x in ipairs(enemies) do
+        local outcome = (byTarget and (byTarget[tostring(x.i)] or byTarget[x.i]))
+            or c.outcome
+        if type(outcome) == "table" and outcome.available ~= false
+            and (outcome.hpDamage ~= nil or outcome.damageTotal ~= nil
+                or outcome.damage ~= nil or type(outcome.statusGiven) == "table") then
+            return true
+        end
+    end
+    return false
+end
+
+-- Auto-trigger consumables are owned by the game's damage/death pipeline;
+-- sending UseConsumable for them is invalid and can be retried every poll.
+local function isAutomaticConsumable(item)
+    if type(item) ~= "table" then return false end
+    local id = string.lower(tostring(item.id or ""))
+    local effects = type(item.effects) == "table" and item.effects or {}
+    return num(effects.auto_revive_percent, 0) > 0 or id == "witches_brew"
+end
+
 local function handleBattle(s)
     local b = s.battle or {}
     -- Nil/missing is not proof that this is our turn. In particular, during
@@ -607,15 +1157,35 @@ local function handleBattle(s)
     -- Bug sebelumnya: filter e.active membuat musuh wave berikutnya (active=false)
     -- terabaikan saat musuh pertama mati -> script berhenti total.
     local alive = {}
+    local targets = {}
+    local statusWillKill = {}
     for i, e in ipairs(b.enemies or {}) do
         if not e.dead and num(e.hp, 0) > 0
             and e.untargetable ~= true and tostring(e.id or "") ~= "the_dutchman" then
-            alive[#alive + 1] = {
+            local entry = {
                 i = num(e.index, i),
                 e = e,
                 dmg = threatOf(e),
                 active = e.active == true,
             }
+            alive[#alive + 1] = entry
+
+            -- PublicStateBuilder exposes this as the game's exact upcoming
+            -- status tick damage (including burn/poison rules). A burn-kill
+            -- target should not consume a card when another enemy remains.
+            local hp = math.max(0, num(e.hp, 0))
+            local pendingStatus = math.max(0, num(e.pendingStatusDamage, 0))
+            local status = type(e.status) == "table" and e.status or {}
+            local burn = math.max(0, num(status.burn, 0))
+            -- Burn bypasses enemy block/defense: compare its tick to HP only,
+            -- never to HP + block. Keep the public pending-damage preview too
+            -- for extra burn triggers, poison, and other guaranteed status ticks.
+            local diesToBurn = burn > 0 and burn >= hp
+            local diesToStatus = diesToBurn or (pendingStatus > 0 and pendingStatus >= hp)
+            statusWillKill[entry.i] = diesToStatus
+            if not diesToStatus then
+                targets[#targets + 1] = entry
+            end
         end
     end
     if #alive == 0 then
@@ -625,31 +1195,285 @@ local function handleBattle(s)
     -- Musuh dengan active=false (flying / wave berikutnya) TETAP bisa ditarget.
     -- Ini penyebab script berhenti saat musuh pertama mati: semua musuh
     -- dimasukkan, bukan hanya yang active.
-    local enemies = alive
+    local enemies = targets
+
+    -- If there are no attack targets because an enemy disappeared/turned
+    -- untargetable, still spend playable block cards without a target before
+    -- ending the turn. Only skip defense when every living enemy is guaranteed
+    -- to die to its next status tick.
+    if #enemies == 0 then
+        local allDieToStatus = #alive > 0
+        for _, x in ipairs(alive) do
+            if not statusWillKill[x.i] then
+                allDieToStatus = false
+                break
+            end
+        end
+        if not allDieToStatus and playDefenseWithoutTarget(s, b) then
+            return
+        end
+        if os.clock() - lastEndTurn > 2 then
+            lastEndTurn = os.clock()
+            if fire("EndTurn", { confirmed = true, intent = "end_turn" }) then
+                log(allDieToStatus
+                    and "EndTurn: semua musuh akan mati oleh tick status sebelum menyerang"
+                    or "EndTurn: tidak ada target; kartu defense tidak tersedia")
+            end
+        end
+        return
+    end
 
     -- incomingHpLoss dari server sudah mencakup block, strength, multi-hit,
     -- poison dan status. Angka manual sering salah (inten>.hits diabaikan).
     local needBlock = authoritativeIncoming(b)
+    -- Public incoming preview can still include an intent from a target that
+    -- will be killed by its guaranteed turn-start status tick.
+    for _, x in ipairs(alive) do
+        if statusWillKill[x.i] then
+            needBlock = math.max(0, needBlock - x.dmg)
+        end
+    end
     local incoming = needBlock + num(b.playerBlock, 0)
     local myHp = num(s.hp, 0)
     local lethal = needBlock >= myHp and myHp > 0
+    local incomingAttack = 0
+    for _, x in ipairs(enemies) do
+        incomingAttack = incomingAttack + attackThreatOf(x.e)
+    end
+    local attackNeedBlock = math.max(0, incomingAttack - num(b.playerBlock, 0))
+    local lethalAttack = attackNeedBlock >= myHp and myHp > 0
+    local weakTarget, largestUnweakenedThreat = nil, 0
+    for _, x in ipairs(enemies) do
+        local status = type(x.e.status) == "table" and x.e.status or {}
+        local threat = attackThreatOf(x.e)
+        if threat > largestUnweakenedThreat and stAmount(status, "weak") <= 0 then
+            weakTarget = x.i
+            largestUnweakenedThreat = threat
+        end
+    end
 
-    -- Pakai potion penyembuh dulu kalau HP kritis / mate
+    -- Keep healing items for a real HP need; then only spend a defense
+    -- consumable when playable hand block cannot cover the attack preview.
     if myHp > 0 and (lethal or myHp / math.max(1, num(s.maxHp, 1)) < cfg.healAt) then
         for _, g in ipairs(s.inventoryGear or {}) do
-            if type(g) == "table" and g.id then
-                local desc = string.lower(tostring(g.desc or g.name or g.id))
-                if string.find(desc, "heal", 1, true) or string.find(desc, "restore", 1, true) then
-                    fire("UseConsumable", {
+            if type(g) == "table" and g.id and not isAutomaticConsumable(g) then
+                local effects = type(g.effects) == "table" and g.effects or {}
+                local desc = string.lower(tostring(g.desc or g.description or g.name or g.id))
+                if num(effects.heal_percent_max_hp, 0) > 0
+                    or num(effects.heal, 0) > 0
+                    or string.find(desc, "heal", 1, true)
+                    or string.find(desc, "restore", 1, true) then
+                    if fire("UseConsumable", {
                         consumableId = g.id,
                         inventoryIndex = g.inventoryIndex,
                         targetIndex = 1,
-                    })
-                    log("Pakai potion " .. tostring(g.id))
+                    }) then
+                        log("Pakai potion heal " .. tostring(g.id))
+                        return
+                    end
+                end
+            end
+        end
+    end
+
+    local handBlockPotential = 0
+    for _, card in ipairs(b.hand) do
+        if card.canPlay ~= false and num(card.cost, 0) <= num(b.energy, 0) then
+            handBlockPotential += math.max(0, cardBlockPotential(card))
+        end
+    end
+    local uncoveredAttack = math.max(0, attackNeedBlock - handBlockPotential)
+    if incomingAttack > 0 and uncoveredAttack > 0 then
+        for _, item in ipairs(s.inventoryGear or {}) do
+            if type(item) == "table" and item.id and not isAutomaticConsumable(item) then
+                local id = string.lower(tostring(item.id))
+                local desc = string.lower(tostring(item.desc or item.description or item.name or id))
+                local effects = type(item.effects) == "table" and item.effects or {}
+                local blockAmount = math.max(
+                    num(effects.consumable_block, 0),
+                    num(effects.gain_guard, 0),
+                    num(effects.gain_block, 0),
+                    num(effects.block, 0)
+                )
+                local isDefense = blockAmount > 0 or id == "def_potion"
+                    or id == "shield_potion" or string.find(id, "def", 1, true)
+                    or string.find(desc, "block", 1, true)
+                    or string.find(desc, "guard", 1, true)
+                if isDefense then
+                    if fire("UseConsumable", {
+                        consumableId = item.id,
+                        inventoryIndex = item.inventoryIndex,
+                        targetIndex = 1,
+                    }) then
+                        log(string.format("Pakai defense potion %s (kurang block %d)",
+                            tostring(item.id), uncoveredAttack))
+                        return
+                    end
+                end
+            end
+        end
+    elseif incomingAttack <= 0 then
+        -- No enemy plans to attack: use offensive potions now so they do not
+        -- compete with defensive cards on an attack turn.
+        for _, item in ipairs(s.inventoryGear or {}) do
+            if type(item) == "table" and item.id and not isAutomaticConsumable(item) then
+                local id = string.lower(tostring(item.id))
+                local desc = string.lower(tostring(item.desc or item.description or item.name or id))
+                local effects = type(item.effects) == "table" and item.effects or {}
+                local damage = num(effects.all_enemy_damage, 0) + num(effects.consumable_damage, 0)
+                    + num(effects.everyone_damage, 0)
+                local isOffense = damage > 0 or num(effects.gain_strength, 0) > 0
+                    or num(effects.apply_vulnerable, 0) > 0 or id == "atk_potion"
+                    or id == "bundle_of_tnt" or string.find(desc, "damage", 1, true)
+                    or string.find(desc, "strength", 1, true)
+                if isOffense and fire("UseConsumable", {
+                    consumableId = item.id,
+                    inventoryIndex = item.inventoryIndex,
+                    targetIndex = 1,
+                }) then
+                    log("Pakai attack potion tanpa incoming attack: " .. tostring(item.id))
                     return
                 end
             end
         end
+    end
+
+    -- Boss-mechanic overrides: Torment must not remain in hand through turn
+    -- end, and Rewrite Code must be spent during Guest 666 encounters.
+    local guest666Present = false
+    for _, x in ipairs(alive) do
+        local id = string.lower(tostring(x.e.id or x.e.enemyId or ""))
+        if id == "guest_666" or id == "guest666" then
+            guest666Present = true
+            break
+        end
+    end
+    local urgentCard
+    for i, c in ipairs(b.hand) do
+        local id = cardId(c)
+        local torment = id == "torment" or id == "status_torment"
+        local rewrite = id == "rewrite_code" or id == "rewrite code"
+        if c.canPlay ~= false and num(c.cost, 0) <= num(b.energy, 0)
+            and (torment or (guest666Present and rewrite)) then
+            urgentCard = {i = i, c = c, reason = torment and "Torment" or "Rewrite Code"}
+            break
+        end
+    end
+    if urgentCard then
+        local c, i = urgentCard.c, urgentCard.i
+        local key = tostring(c.instanceId or (tostring(c.id or "card") .. ":" .. tostring(i)))
+        local recent = lastPlay[key]
+        local coolingDown = type(recent) == "table"
+            and recent.revision == s.serverRevision
+            and os.clock() - recent.at < 1.25
+        if not coolingDown then
+            local handIndex = num(c.index, i)
+            local indexedCard = (b.hand or {})[handIndex]
+            if not indexedCard
+                or tostring(indexedCard.instanceId or "") ~= tostring(c.instanceId or "") then
+                handIndex = i
+            end
+            local payload = {handIndex = handIndex}
+            if c.instanceId ~= nil then payload.cardInstanceId = c.instanceId end
+            if fire("PlayCard", payload) then
+                lastPlay[key] = {revision = s.serverRevision, at = os.clock()}
+                log("Play boss mechanic: " .. urgentCard.reason)
+            end
+        end
+        return
+    end
+
+    local reflectbotActive = false
+    for _, x in ipairs(alive) do
+        if stAmount(x.e.status, "reflectbot") > 0 then
+            reflectbotActive = true
+            break
+        end
+    end
+
+    local highBlockTarget, highBlockAmount = nil, 5
+    for _, x in ipairs(enemies) do
+        local block = math.max(0, num(x.e.block, 0))
+        if block > highBlockAmount then
+            highBlockTarget, highBlockAmount = x, block
+        end
+    end
+    local highBlockBurnAvailable = false
+    if highBlockTarget then
+        for _, c in ipairs(b.hand) do
+            if c.canPlay ~= false and num(c.cost, 0) <= num(b.energy, 0)
+                and burnAmountForTarget(c, highBlockTarget.i) > 0
+                and hasAttackTargetPreview(c, {highBlockTarget}) then
+                highBlockBurnAvailable = true
+                break
+            end
+        end
+    end
+
+    local attackCardPresent = false
+    local attackTargetAvailable = false
+    for _, c in ipairs(b.hand) do
+        if isAttackCard(c) then
+            attackCardPresent = true
+            if hasAttackTargetPreview(c, enemies) then
+                attackTargetAvailable = true
+                break
+            end
+        end
+    end
+    if attackCardPresent and not attackTargetAvailable and not highBlockBurnAvailable then
+        -- Some bosses/enemies temporarily disappear or become untargetable.
+        -- In that state attack previews vanish, but block cards remain usable.
+        if playDefenseWithoutTarget(s, b) then
+            return
+        end
+        if os.clock() - lastEndTurn > 2 then
+            lastEndTurn = os.clock()
+            if fire("EndTurn", { confirmed = true, intent = "end_turn" }) then
+                log("EndTurn: attack target unavailable; no playable defense left")
+            end
+        end
+        return
+    end
+
+    -- Priority order:
+    --   1) playable 0-cost ATTACKS first (some draw cards);
+    --   2) apply Weak to the unweakened enemy with the largest incoming hit;
+    --   3) block cards until remaining incoming damage is covered;
+    --   4) then spend remaining cards on offense/setup.
+    -- Each poll reads fresh server state, so newly drawn cards are included.
+    local freeAttackAvailable = false
+    local weakCardAvailable = false
+    local defenseAvailable = false
+    for _, c in ipairs(b.hand) do
+        if c.canPlay ~= false and num(c.cost, 0) <= num(b.energy, 0) then
+            if num(c.cost, 0) <= 0 and isAttackCard(c)
+                and not (reflectbotActive and not isBurnCard(c)) then
+                freeAttackAvailable = true
+            end
+            if weakTarget and weakAmountForTarget(c, weakTarget) > 0 then
+                weakCardAvailable = true
+            end
+            if cardBlockPotential(c) > 0 then
+                defenseAvailable = true
+            end
+        end
+    end
+    local priorityMode = "normal"
+    if lethalAttack and attackNeedBlock > 0 and defenseAvailable then
+        -- Do not spend the turn on a free attack or a Weak card while a
+        -- playable block card can prevent an otherwise lethal hit.
+        priorityMode = "defend"
+    elseif highBlockTarget and highBlockBurnAvailable then
+        -- Use Burn on the high-block target when a playable, target-valid Burn
+        -- card is actually present. Without one, retain the normal play order.
+        priorityMode = "high_block_burn"
+    elseif freeAttackAvailable then
+        priorityMode = "free_attack"
+    elseif weakCardAvailable then
+        priorityMode = "apply_weak"
+    elseif attackNeedBlock > 0 and defenseAvailable then
+        priorityMode = "defend"
     end
 
     -- Evaluasi setiap pasangan (kartu, target) memakai preview outcome dari server.
@@ -664,7 +1488,24 @@ local function handleBattle(s)
         local key = tostring(c.instanceId or (tostring(c.id or "card") .. ":" .. tostring(i)))
         local recent = lastPlay[key]
         local affordable = num(c.cost, 0) <= num(b.energy, 0)
-        if c.canPlay ~= false and affordable then
+        local freeAttack = num(c.cost, 0) <= 0 and isAttackCard(c)
+            and not (reflectbotActive and not isBurnCard(c))
+        local appliesWeak = weakTarget and weakAmountForTarget(c, weakTarget) > 0
+        local isDefense = cardBlockPotential(c) > 0
+        local defenseOnlyWithoutAttack = incomingAttack <= 0
+            and isDefense and not hasUsefulNonBlockEffect(c)
+        local eligibleByPriority = priorityMode == "normal"
+            or (priorityMode == "free_attack" and freeAttack)
+            or (priorityMode == "apply_weak" and appliesWeak)
+            or (priorityMode == "defend" and isDefense)
+            or (priorityMode == "high_block_burn" and highBlockTarget ~= nil
+                and burnAmountForTarget(c, highBlockTarget.i) > 0)
+        if defenseOnlyWithoutAttack and not appliesWeak then
+            eligibleByPriority = false
+        end
+        local allowedDuringReflectbot = not reflectbotActive
+            or isBurnCard(c) or (isDefense and not isAttackCard(c))
+        if c.canPlay ~= false and affordable and eligibleByPriority and allowedDuringReflectbot then
             playableCount = playableCount + 1
             local coolingDown = type(recent) == "table"
                 and recent.revision == s.serverRevision
@@ -674,11 +1515,19 @@ local function handleBattle(s)
             else
                 local hadUsableOutcome = false
                 for _, x in ipairs(enemies) do
-                    local sc = cardTargetScore(c, b, s, enemies, incoming, needBlock, lethal, x.i)
-                    if sc > -1e8 then
-                        hadUsableOutcome = true
-                        if not best or sc > best.score then
-                            best = { i = i, c = c, score = sc, key = key, target = x.i }
+                    local forceWeakTarget = appliesWeak
+                        and (priorityMode == "apply_weak" or priorityMode == "free_attack")
+                    local rightWeakTarget = not forceWeakTarget
+                        or (x.i == weakTarget and weakAmountForTarget(c, x.i) > 0)
+                    local rightHighBlockTarget = priorityMode ~= "high_block_burn"
+                        or (highBlockTarget ~= nil and x.i == highBlockTarget.i)
+                    if rightWeakTarget and rightHighBlockTarget then
+                        local sc = cardTargetScore(c, b, s, enemies, incoming, attackNeedBlock, lethalAttack, x.i)
+                        if sc > -1e8 then
+                            hadUsableOutcome = true
+                            if not best or sc > best.score then
+                                best = { i = i, c = c, score = sc, key = key, target = x.i }
+                            end
                         end
                     end
                 end
@@ -710,8 +1559,11 @@ local function handleBattle(s)
         local sent = fire("PlayCard", payload)
         if sent then
             lastPlay[best.key] = { revision = s.serverRevision, at = os.clock() }
-            log(string.format("Play %s (cost %s, score %.1f) -> enemy %d",
-                tostring(best.c.name or best.c.id), tostring(best.c.cost), best.score, best.target))
+            local why = priorityMode == "apply_weak"
+                and " [Weak: incoming terbesar]"
+                or priorityMode == "free_attack" and " [0-cost attack]" or ""
+            log(string.format("Play %s (cost %s, score %.1f)%s -> enemy %d",
+                tostring(best.c.name or best.c.id), tostring(best.c.cost), best.score, why, best.target))
         end
     elseif playableCount > 0 or waitingForOutcome then
         -- Never EndTurn merely because a playable card is waiting on a server
@@ -728,20 +1580,64 @@ end
 ---------------------------------------------------------------------
 --map / path choice
 ---------------------------------------------------------------------
+local function roomType(room)
+    if type(room) ~= "table" then return "unknown" end
+    local kind = string.lower(tostring(room.type or room.roomType or "unknown"))
+    if string.find(kind, "elite", 1, true) then
+        return "elite"
+    elseif kind == "boss" or string.find(kind, "boss", 1, true) then
+        return "boss"
+    elseif kind == "combat" or kind == "fight" or kind == "battle" then
+        return "combat"
+    elseif kind == "rest" or kind == "unknown" or kind == "event"
+        or kind == "shop" or kind == "treasure" or kind == "chest" then
+        return kind == "chest" and "treasure" or kind
+    end
+    return "unknown"
+end
+
 local function roomTypeAt(s, idx)
-    local floors = (s.map or {}).floors or {}
-    local list = floors[idx]
-    if type(list) == "table" then
-        for _, r in ipairs(list) do
-            if type(r) == "table" and not r.visited then
-                return tostring(r.type or "combat"), r
-            end
-        end
-        if type(list[1]) == "table" then
-            return tostring(list[1].type or "combat"), list[1]
+    local map = s.map or {}
+    local floors = map.floors or {}
+    local floorIndex = math.max(1, num(map.floor, num(s.floor, 1)))
+    local roomIndex = tonumber(idx)
+    local room = roomIndex and type(floors[floorIndex]) == "table"
+        and floors[floorIndex][roomIndex] or nil
+    return roomType(room), room
+end
+
+-- Count the fewest Elites on any valid continuation from this node to the
+-- final floor. Map links point to room indices on the NEXT floor. Scoring only
+-- the current room is insufficient: it can lead into an Elite a few floors on.
+local function minimumFutureElites(map, floorIndex, roomIndex, memo)
+    local floors = type(map.floors) == "table" and map.floors or {}
+    local floorRooms = floors[floorIndex]
+    local room = type(floorRooms) == "table" and floorRooms[roomIndex] or nil
+    if type(room) ~= "table" or room.locked == true or room.contentAvailable == false then
+        return math.huge
+    end
+
+    local key = tostring(floorIndex) .. ":" .. tostring(roomIndex)
+    if memo[key] ~= nil then return memo[key] end
+
+    local ownElite = roomType(room) == "elite" and 1 or 0
+    if floorIndex >= #floors then
+        memo[key] = ownElite
+        return ownElite
+    end
+
+    local links = type(room.links) == "table" and room.links or {}
+    local best = math.huge
+    for _, nextIndex in ipairs(links) do
+        local nextRoomIndex = math.floor(num(nextIndex, 0))
+        if nextRoomIndex > 0 then
+            best = math.min(best,
+                minimumFutureElites(map, floorIndex + 1, nextRoomIndex, memo))
         end
     end
-    return "combat", nil
+    if best < math.huge then best = best + ownElite end
+    memo[key] = best
+    return best
 end
 
 local function handleMap(s)
@@ -750,41 +1646,67 @@ local function handleMap(s)
         return
     end
 
-    local hpPct = num(s.hp, 1) / math.max(1, num(s.maxHp, 1))
     local gold = num(s.gold, 0)
-
+    local hpRatio = num(s.hp, 0) / math.max(1, num(s.maxHp, 1))
+    local map = s.map or {}
+    local floorIndex = math.max(1, num(map.floor, num(s.floor, 1)))
+    local openingFloor = num(s.act, 1) == 1 and floorIndex == 1
+    -- Opening exception: the user wants an available Unknown first on floor 1
+    -- of Act 1. After that, Rest wins over Unknown, especially at low HP.
+    -- The minimum-Elite route constraint remains higher priority than weights.
     local weights = {
-        combat = 55,
-        elite = hpPct > 0.65 and 95 or 12,
-        boss = hpPct > 0.7 and 105 or 15,
-        event = 60,
-        rest = hpPct < cfg.healAt and 130 or 30,
-        shop = gold >= 120 and 90 or 45,
-        treasure = 80,
-        unknown = 50,
+        combat = 0,
+        boss = -100,
+        event = 2,
+        rest = hpRatio < 0.8 and 20 or 12,
+        shop = gold >= 120 and 3 or 1,
+        treasure = 2,
+        unknown = openingFloor and 30 or -2,
     }
 
-    local bestPos, bestScore, bestType = 1, -1, "combat"
+    local routeMemo = {}
+    local bestPos, bestScore, bestType, bestEliteCount = nil, -math.huge, "unknown", math.huge
+    local resolvedCount = 0
+    local blockedElites = 0
+    local choices = {}
     for pos, idx in ipairs(available) do
-        local typ = roomTypeAt(s, idx)
-        local sc = weights[typ] or weights.unknown
-        if cfg.winFirst and (typ == "elite" or typ == "boss") and hpPct > 0.75 then
-            sc = sc + 20
+        local typ, room = roomTypeAt(s, idx)
+        local eliteCount = room and minimumFutureElites(map, floorIndex, tonumber(idx), routeMemo)
+            or math.huge
+        local convenience = weights[typ] or weights.unknown
+        if room and typ ~= "elite" then
+            resolvedCount = resolvedCount + 1
+        elseif room and typ == "elite" then
+            blockedElites = blockedElites + 1
         end
-        if cfg.minHpLoss and hpPct < 0.5 and (typ == "elite" or typ == "boss") then
-            sc = sc - 60
-        end
-        if sc > bestScore then
-            bestScore = sc
-            bestPos = pos
-            bestType = typ
+        choices[#choices + 1] = string.format("%s:%s=%s[futureElite=%s]",
+            tostring(pos), tostring(idx), typ,
+            eliteCount < math.huge and tostring(eliteCount) or "unresolved")
+        -- Never enter an Elite room, even when it is the only available node.
+        if room and typ ~= "elite" and eliteCount < math.huge then
+            local sc = convenience
+            if eliteCount < bestEliteCount
+                or (eliteCount == bestEliteCount and sc > bestScore) then
+                bestEliteCount = eliteCount
+                bestScore = sc
+                bestPos = pos
+                bestType = typ
+            end
         end
     end
 
+    if not bestPos or resolvedCount == 0 or bestEliteCount == math.huge then
+        if blockedElites > 0 then
+            log("Map: hanya Elite yang tersedia; tidak memilih Elite sesuai pengaturan")
+            return
+        end
+        log("Map: tidak ada rute ke depan yang bisa diverifikasi; tidak memilih secara buta")
+        return
+    end
     local chosenIndex = available[bestPos]
     fire("ChooseRoom", { index = chosenIndex })
-    log(string.format("Path -> %s (index %s, score %.1f, hp %.0f%%)",
-        bestType, tostring(chosenIndex), bestScore, hpPct * 100))
+    log(string.format("Path -> %s (room %s, future Elites minimum %s, opsi: %s)",
+        bestType, tostring(chosenIndex), tostring(bestEliteCount), table.concat(choices, " | ")))
 end
 
 ---------------------------------------------------------------------
@@ -793,11 +1715,228 @@ end
 local cardPickScore -- didefinisikan di bawah; dipakai event & choice
 local eventHandled = {}
 
+local function startingRuneRisk(choice, s)
+    if type(choice) ~= "table" then return true, "data tidak valid" end
+
+    local ok, blocked = pcall(function()
+        return EventChoiceRisk.AdminChoiceBlocked(s, choice)
+    end)
+    if ok and blocked then return true, "risiko lethal untuk party" end
+
+    local function harmfulEffect(value, depth)
+        if type(value) ~= "table" or depth > 5 then return false end
+        local effect = string.lower(tostring(value.effect or value.kind or value.id or ""))
+        local harmful = {
+            curse = true, add_curse = true, lose_hp = true, hp_loss = true,
+            lose_max_hp = true, max_hp_loss = true,
+            lose_all_but_one_max_hp = true, self_damage = true,
+            lose_gold = true, gold_loss = true, self_poison = true,
+        }
+        if harmful[effect] then return true end
+        for key, child in pairs(value) do
+            local lowered = string.lower(tostring(key))
+            if (lowered == "max_hp_loss" or lowered == "hp_loss"
+                or lowered == "self_damage" or lowered == "curse"
+                or lowered == "lose_gold" or lowered == "gold_loss"
+                or lowered == "self_poison")
+                and (child == true or num(child, 0) > 0) then
+                return true
+            end
+            if type(child) == "table" and harmfulEffect(child, depth + 1) then
+                return true
+            end
+        end
+        return false
+    end
+    if harmfulEffect(choice, 0) then return true, "mengandung efek berbahaya" end
+
+    local description = string.lower(tostring(choice.desc or choice.description or ""))
+    local riskyPhrases = {
+        "curse", "take damage", "lose hp",
+        "lose max hp", "lose all but", "damage yourself",
+        "reduce max hp", "lose gold", "pay ",
+        "sacrifice", "poison yourself",
+    }
+    for _, phrase in ipairs(riskyPhrases) do
+        if string.find(description, phrase, 1, true) then
+            return true, "deskripsi menunjukkan penalti: " .. phrase
+        end
+    end
+    return false
+end
+
+local function startingRuneScore(choice, s)
+    local description = string.lower(table.concat({
+        tostring(choice.name or ""),
+        tostring(choice.desc or choice.description or ""),
+        tostring(choice.id or ""),
+    }, " "))
+    local score = 10
+    local function addIfContains(words, points)
+        for _, word in ipairs(words) do
+            if string.find(description, word, 1, true) then
+                score = score + points
+                return
+            end
+        end
+    end
+    addIfContains({"draw", "card draw"}, 32)
+    addIfContains({"energy", "nrg"}, 32)
+    addIfContains({"heal", "healing", "restore hp"}, 26)
+    addIfContains({"block", "guard", "defense"}, 25)
+    addIfContains({"burn", "damage", "attack", "strength"}, 22)
+    addIfContains({"max hp", "maximum health"}, 20)
+    addIfContains({"relic", "potion", "consumable"}, 16)
+    addIfContains({"combat", "battle", "enemy"}, 12)
+    addIfContains({"gold", "tix"}, 10)
+
+    local hpLoss = num(choice.hp_loss, 0) + num(choice.max_hp_loss, 0)
+    score = score - hpLoss * (num(s.hp, 1) <= hpLoss and 100 or 4)
+    if string.find(description, "lose gold", 1, true)
+        or string.find(description, "pay ", 1, true)
+        or string.find(description, "sacrifice", 1, true) then
+        score = score - 12
+    end
+    return score
+end
+
+local function handleStartingRune(s)
+    if tostring(s.mode or "") ~= "map" then return false end
+    local flags = type(s.flags) == "table" and s.flags or {}
+    if flags.startingRuneChosen == true or type(s.ancientTask) == "table" then
+        return false
+    end
+    local choices = type(s.startingRuneChoices) == "table" and s.startingRuneChoices or {}
+    if #choices == 0 then return false end
+
+    local bestIndex, bestScore = nil, -math.huge
+    local rejected = {}
+    for i, choice in ipairs(choices) do
+        local risk, reason = startingRuneRisk(choice, s)
+        if risk then
+            rejected[#rejected + 1] = tostring(choice.name or choice.id or i) .. ": " .. reason
+        else
+            local score = startingRuneScore(choice, s)
+            if score > bestScore then
+                bestIndex, bestScore = i, score
+            end
+        end
+    end
+
+    if not bestIndex then
+        log("NPC/Admin: semua starting relic tampak berisiko; tidak memilih otomatis ("
+            .. table.concat(rejected, " | ") .. ")")
+        return true
+    end
+
+    local chosen = choices[bestIndex]
+    if fire("ChooseStartingRune", {index = bestIndex}) then
+        log(string.format("NPC/Admin: pilih relic aman #%d %s (score %.1f)",
+            bestIndex, tostring(chosen.name or chosen.id or "?"), bestScore))
+    end
+    return true
+end
+
+local function handleAncientTask(s)
+    if tostring(s.mode or "") ~= "map" then return false end
+    local taskChoice = type(s.ancientTask) == "table" and s.ancientTask or nil
+    if not taskChoice then return false end
+
+    local choices = type(taskChoice.choices) == "table" and taskChoice.choices or {}
+    if #choices == 0 then return true end
+
+    local kind = string.lower(tostring(taskChoice.kind or ""))
+    local operation = string.lower(tostring(taskChoice.operation or ""))
+    local destructive = operation == "remove" or operation == "transform"
+    local required = kind == "deck"
+        and math.max(1, math.floor(num(
+            taskChoice.remaining or taskChoice.selectionCount or taskChoice.maximum, 1
+        )))
+        or 1
+    required = math.min(required, #choices)
+
+    local ranked = {}
+    for i, entry in ipairs(choices) do
+        local choice = type(entry) == "table" and entry or {id = tostring(entry)}
+        local card = type(choice.card) == "table" and choice.card or choice
+        if kind == "deck" and choice.deckIndex then
+            card = (s.deck or {})[num(choice.deckIndex, 0)] or card
+        end
+        local score
+        if kind == "deck" and (operation == "upgrade" or operation == "smith") then
+            score = smithPickScore(card, s)
+        else
+            score = cardPickScore(card, s, destructive and "discard" or "reward")
+        end
+        ranked[#ranked + 1] = {index = i, score = score}
+    end
+    table.sort(ranked, function(a, b)
+        if a.score == b.score then return a.index < b.index end
+        if destructive then return a.score < b.score end
+        return a.score > b.score
+    end)
+
+    local indices = {}
+    for i = 1, required do
+        local rankedChoice = ranked[i]
+        if not rankedChoice or (not destructive and rankedChoice.score <= -1000) then
+            log("NPC/Admin task: opsi aman tidak tersedia; tidak memilih Curse/junk secara otomatis")
+            return true
+        end
+        indices[#indices + 1] = rankedChoice.index
+    end
+
+    local payload = {task = true}
+    if #indices == 1 then
+        payload.index = indices[1]
+    else
+        payload.indices = indices
+    end
+    if fire("ChooseStartingRune", payload) then
+        local picked = {}
+        for _, index in ipairs(indices) do
+            local entry = choices[index]
+            local card = type(entry) == "table" and (entry.card or entry) or {}
+            picked[#picked + 1] = tostring(card.name or card.id or index)
+        end
+        log("NPC/Admin task: pilih " .. table.concat(picked, ", ") .. " (" .. kind .. ")")
+    end
+    return true
+end
+
+local function handleAncientProceed(s)
+    local choices = type(s.startingRuneChoices) == "table" and s.startingRuneChoices or {}
+    if tostring(s.mode or "") ~= "map"
+        or s.ancientProceedPending ~= true
+        or type(s.ancientTask) == "table"
+        or #choices > 0 then
+        return false
+    end
+
+    if fire("ChooseStartingRune", {proceed = true}) then
+        log("NPC/Admin: Proceed otomatis")
+    end
+    return true
+end
+
 -- Skor efek event. Mengembalikan nil bila efek damage >= HP saat ini
 -- (pilihan itu memaksa player mati -> ditolak).
 local function eventEffectScore(ef, s)
     local kind = string.lower(tostring(ef.effect or ""))
     local val = num(ef.val, 0)
+    -- Never take an Unknown/Event option that adds a Curse, even if it also
+    -- offers another attractive effect.
+    if string.find(kind, "curse", 1, true) then return nil end
+    local cardId = string.lower(tostring(ef.cardId or ef.card_id
+        or ef.cardName or ef.card_name or ""))
+    if string.find(cardId, "curse", 1, true) then return nil end
+    if (string.find(kind, "add_card", 1, true)
+            or string.find(kind, "grant_card", 1, true)
+            or string.find(kind, "card_reward", 1, true))
+        and (ef.isCurse == true or ef.is_curse == true
+            or string.lower(tostring(ef.rarity or ef.typeName or "")) == "curse") then
+        return nil
+    end
     if kind == "damage" or kind == "hp_loss" or kind == "lose_hp" then
         local hp = num(s.hp, 0)
         if val >= hp then return nil end
@@ -837,19 +1976,32 @@ local function handleEvent(s)
         return
     end
 
-    local key = tostring(s.runId) .. ":" .. tostring(s.floor) .. ":" .. tostring(ev.id)
-    if eventHandled[key] then
-        -- Pilihan sudah dikirim; server menganggap event selesai tapi phase
-        -- belum pindah -- perlu FinishReward untuk keluar.
-        fire("FinishReward", {})
-        log("Event: proceed")
-        return
+    local key = table.concat({
+        tostring(s.runId), tostring(s.floor), tostring(ev.id), nodeId,
+    }, ":")
+    local pending = eventHandled[key]
+    if type(pending) == "table" then
+        local revision = tostring(s.serverRevision or
+            (s.runLifecycle and s.runLifecycle.commandRevision) or "?")
+        if revision ~= pending.revision then
+            -- State changed after the option was submitted. If the node did
+            -- not change, finish the resolved event instead of replaying it.
+            fire("FinishReward", {})
+            log("Event: proceed (state changed)")
+            return
+        elseif os.clock() - pending.at < math.max(1.5, cfg.poll * 3) then
+            return
+        end
+        -- No state acknowledgement: allow the option to be retried below.
+        eventHandled[key] = nil
     end
-    local best, bestScore = 1, -1
+    local best, bestScore = nil, -math.huge
     for i, ch in ipairs(node.choices or {}) do
         local sc = 0
-        local reject = false
+        local reject = string.find(string.lower(tostring(ch.desc or "")),
+            "curse", 1, true) ~= nil
         for _, ef in ipairs(ch.effects or {}) do
+            if reject then break end
             local v = eventEffectScore(ef, s)
             if v == nil then
                 reject = true
@@ -870,8 +2022,19 @@ local function handleEvent(s)
         end
     end
 
+    if not best then
+        -- Do not fall back to choice 1: every option may be harmful and a
+        -- Curse-producing option must never be selected implicitly.
+        log("Event: semua opsi ditolak (mis. menambah Curse); menunggu pilihan aman")
+        return
+    end
+
     if fire("EventOption", { index = best }) then
-        eventHandled[key] = true
+        eventHandled[key] = {
+            revision = tostring(s.serverRevision or
+                (s.runLifecycle and s.runLifecycle.commandRevision) or "?"),
+            at = os.clock(),
+        }
         log("Event option " .. best .. " (score " .. string.format("%.1f", bestScore) .. ")")
     end
 end
@@ -899,6 +2062,9 @@ end
 cardPickScore = function(c, s, purpose)
     if type(c) ~= "table" then return -1e9 end
     if isJunkCard(c) then return -1000 end
+    -- Never add/select a Curse from rewards, shops, or generated choices.
+    -- Discard/removal scoring still treats a Curse as a desirable removal.
+    if isCurseCard(c) and purpose ~= "discard" then return -1000 end
 
     local o = type(c.outcome) == "table" and c.outcome or {}
     local d = string.lower(tostring(c.desc or c.printed_desc or ""))
@@ -951,7 +2117,13 @@ cardPickScore = function(c, s, purpose)
 
     -- Pemanggil yang memilih "terendah" (discard/remove) mengurutkan
     -- ascending; yang memilih "terbaik" mengambil yang tertinggi.
-    return sc - num(c.cost, 0) * 2
+    sc = sc - num(c.cost, 0) * 2
+    if purpose == "reward" then
+        local rank = cardPreferenceRank(c)
+        -- Combat rewards use a strict ordering: Defense > Burn > Attack > other.
+        sc = sc + (({[1] = 300000, [2] = 200000, [3] = 100000})[rank] or 0)
+    end
+    return sc
 end
 
 -- Score how costly it would be to lose this card right now. Unlike a reward
@@ -1026,7 +2198,76 @@ local function smithPickScore(c, s)
         + math.max(0, num(c.upgradeBlock, 0)) * 1.5
         + math.max(0, num(c.upgradeDraw, 0)) * 12
         + math.max(0, num(c.upgradeEnergy, 0)) * 16
+    local rank = cardPreferenceRank(c)
+    score = score + (({[1] = 300000, [2] = 200000, [3] = 100000})[rank] or 0)
     return score
+end
+
+-- Potion value: prefer reliable combat swing (energy/draw/extra turn),
+-- then broad damage/control and useful healing. Unknown/weak potions stay
+-- replaceable instead of being treated as equally valuable.
+local function potionScore(item, s)
+    if type(item) ~= "table" then return -1e9 end
+    local id = string.lower(tostring(item.id or ""))
+    local desc = string.lower(tostring(item.desc or item.description or item.name or id))
+    local effects = type(item.effects) == "table" and item.effects or {}
+    local score = 20
+
+    if num(effects.extra_turn, 0) > 0 or string.find(desc, "extra turn", 1, true) then
+        score = score + 100
+    end
+    if num(effects.gain_energy, 0) > 0 or string.find(desc, "energy", 1, true)
+        or string.find(desc, "nrg", 1, true) then
+        score = score + 45 + num(effects.gain_energy, 1) * 8
+    end
+    local draw = num(effects.draw_cards, 0)
+    if draw > 0 or string.find(desc, "draw", 1, true) then
+        score = score + 32 + math.max(draw, 1) * 8
+    end
+    if num(effects.choose_hand_card_type, -1) >= 0 then
+        score = score + 42
+    end
+    local dmg = num(effects.all_enemy_damage, 0) + num(effects.consumable_damage, 0)
+        + num(effects.everyone_damage, 0)
+    if dmg > 0 or string.find(desc, "deal", 1, true) then
+        score = score + 20 + dmg * 0.8
+    end
+    if num(effects.apply_vulnerable, 0) > 0 or num(effects.apply_weak, 0) > 0 then
+        score = score + 28
+    end
+    if num(effects.heal_percent_max_hp, 0) > 0 or string.find(desc, "heal", 1, true)
+        or string.find(desc, "restore", 1, true) then
+        local missing = math.max(0, num(s.maxHp, 0) - num(s.hp, 0))
+        score = score + 18 + math.min(missing, 30) * 0.8
+    end
+    if num(effects.gain_strength, 0) > 0 or num(effects.gain_regen, 0) > 0
+        or num(effects.gain_thorns, 0) > 0 then
+        score = score + 24
+    end
+    if num(effects.consumable_block, 0) > 0 or num(effects.gain_guard, 0) > 0 then
+        score = score + 15
+    end
+
+    -- Some public reward snapshots omit effects; keep key known items ranked.
+    local known = {
+        bloxy_cola = 82, goala_cola = 86, toms_beans = 70, quick_potion = 78,
+        atk_potion = 68, def_potion = 62, skl_potion = 68, pwr_potion = 74,
+        noob_potion = 88, healing_potion = 48, bundle_of_tnt = 45,
+        epicsauce = 58, flashbang = 52, sparkler = 50, shield_potion = 38,
+        spork = 30, ninja_jump_potion = 32, ninja_blink_potion = 28,
+    }
+    if known[id] then score = math.max(score, known[id]) end
+    -- This item is a one-shot death-prevention effect, not a manually usable
+    -- heal. Keep it as a high-value reward and never send UseConsumable for it.
+    if num(effects.auto_revive_percent, 0) > 0 or id == "witches_brew" then
+        score = math.max(score, 96)
+    end
+    if id == "wild_potion" then score = math.max(score, 42) end
+    return score
+end
+
+local function isConsumable(item)
+    return type(item) == "table" and tostring(item.slot or "consumable") == "consumable"
 end
 
 local function handleReward(s)
@@ -1104,33 +2345,66 @@ local function handleReward(s)
         return
     end
 
-    if not rw.takenGear and type(rw.gearChoices) == "table" and #rw.gearChoices > 0 then
-        -- Pilih gear terbaik: potion/penyembuh HP dulu, lalu gear biasa.
-        local miss = math.max(0, num(s.maxHp, 1) - num(s.hp, 0))
-        local best, bestScore = 1, -1e9
-        for i, g in ipairs(rw.gearChoices) do
-            if type(g) == "table" and not isJunkCard(g) then
-                local desc = string.lower(tostring(g.desc or g.name or ""))
-                local sc = 10
-                if string.find(desc, "heal", 1, true) or string.find(desc, "restore", 1, true) then
-                    sc = 20 + miss * 2
-                end
-                if sc > bestScore then
-                    bestScore = sc
-                    best = i
-                end
-            end
-        end
-        fire("TakeReward", { rewardType = "gear", index = best })
-        log("Ambil gear #" .. best)
-        return
-    end
-
     if not rw.takenStolenCard and type(rw.stolenCardChoice) == "table"
         and #rw.stolenCardChoice > 0 then
         fire("TakeReward", { rewardType = "stolen_card", index = 1 })
         log("Ambil kartu curian")
         return
+    end
+
+    if not rw.takenGear and type(rw.gearChoices) == "table" and #rw.gearChoices > 0 then
+        local best, bestScore, bestItem
+        for i, g in ipairs(rw.gearChoices) do
+            if type(g) == "table" and g.rewardTaken ~= true and isConsumable(g) then
+                local sc = potionScore(g, s)
+                if not best or sc > bestScore then
+                    best, bestScore, bestItem = i, sc, g
+                end
+            end
+        end
+
+        if best and bestScore >= 35 then
+            local capacity = math.max(1, num(s.consumableSlots, 3))
+            local potions = {}
+            for index, g in ipairs(s.inventoryGear or {}) do
+                if isConsumable(g) then
+                    potions[#potions + 1] = {
+                        index = num(g.inventoryIndex, index),
+                        score = potionScore(g, s),
+                        item = g,
+                    }
+                end
+            end
+
+            if #potions >= capacity then
+                table.sort(potions, function(a, b) return a.score < b.score end)
+                local replace = potions[1]
+                if not replace or bestScore <= replace.score + 5 then
+                    log(string.format("Skip potion %s (nilai %.0f; tidak lebih baik dari inventory)",
+                        tostring(bestItem.name or bestItem.id or "?"), bestScore))
+                    fire("TakeReward", { rewardType = "skip" })
+                    return
+                end
+
+                if fire("DiscardConsumable", { inventoryIndex = replace.index }) then
+                    log(string.format("Buang potion %s (%.0f) untuk %s (%.0f)",
+                        tostring(replace.item.name or replace.item.id or "?"), replace.score,
+                        tostring(bestItem.name or bestItem.id or "?"), bestScore))
+                end
+                return
+            end
+
+            if fire("TakeReward", { rewardType = "gear", index = best }) then
+                log(string.format("Ambil potion %s (nilai %.0f)",
+                    tostring(bestItem.name or bestItem.id or "?"), bestScore))
+            end
+            return
+        elseif best then
+            log(string.format("Skip potion lemah %s (nilai %.0f)",
+                tostring(bestItem.name or bestItem.id or "?"), bestScore))
+            fire("TakeReward", { rewardType = "skip" })
+            return
+        end
     end
 
     fire("FinishReward", {})
@@ -1178,7 +2452,8 @@ local function handleShop(s)
         if type(list) == "table" then
             for i, it in ipairs(list) do
                 if type(it) == "table" and not it.sold and not it.purchased
-                    and not isJunkCard(it.item or it) then
+                    and not isJunkCard(it.item or it)
+                    and not (kind == "cards" and isCurseCard(it.item or it)) then
                     local price = num(it.price or it.currentPrice or it.discountedPrice, 0)
                     -- Enforce reserveGold: jangan sampai kehilangan reserve.
                     if price > 0 and price <= gold and price <= gold - cfg.reserveGold
@@ -1205,48 +2480,56 @@ end
 ---------------------------------------------------------------------
 --rest / treasure
 ---------------------------------------------------------------------
-local restHandled = {}
 local treasureChestDone = {}
-
-local function findRestProceedButton()
-    local roots = { game.Players.LocalPlayer.PlayerGui }
-    local ok, hui = pcall(gethui)
-    if ok and hui then
-        roots[#roots + 1] = hui
-    end
-    for _, root in ipairs(roots) do
-        for _, d in ipairs(root:GetDescendants()) do
-            if d:IsA("TextButton") and d.Name == "RestSiteProceedButton" and d.Visible then
-                return d
-            end
-        end
-    end
-    return nil
-end
+local lastTreasureScan = 0
 
 local function handleRest(s)
-    local key = tostring(s.runId) .. ":" .. tostring(s.floor)
-    local hpPct = num(s.hp, 1) / math.max(1, num(s.maxHp, 1))
+    local rs = type(s.restSite) == "table" and s.restSite or {}
+    local used = type(rs.usedActions) == "table" and rs.usedActions or {}
+    local hpRatio = num(s.hp, 0) / math.max(1, num(s.maxHp, 1))
+    local wantsHeal = hpRatio <= cfg.healAt
+    local hasUsedAction = next(used) ~= nil
 
-    if not restHandled[key] then
-        if hpPct < cfg.healAt then
-            if fire("RestAction", { action = "rest" }) then
-                restHandled[key] = true
-                log("Rest: heal (HP " .. math.floor(hpPct * 100) .. "%)")
-            end
-        else
-            if fire("RestAction", { action = "train" }) then
-                restHandled[key] = true
-                log("Rest: Smith (HP aman " .. math.floor(hpPct * 100) .. "%); memilih upgrade terbaik")
+    -- Confirm completion from authoritative public state, not from the fact
+    -- that FireServer was called. Single-action Rest Sites should leave after
+    -- the first confirmed action; multi-action relics may take Heal + Smith.
+    if hasUsedAction and rs.multiAction ~= true then
+        fire("RestAction", { action = "leave" })
+        return
+    end
+
+    if wantsHeal and used.heal ~= true then
+        if fire("RestAction", { action = "heal" }) then
+            log("Rest: meminta heal (HP " .. tostring(math.floor(hpRatio * 100)) .. "%)")
+        end
+        return
+    end
+
+    if used.upgrade ~= true then
+        local bestIndex, bestScore, bestCard
+        for i, card in ipairs(s.deck or {}) do
+            if type(card) == "table" and card.upgradeable == true then
+                local score = smithPickScore(card, s)
+                if not bestIndex or score > bestScore then
+                    bestIndex, bestScore, bestCard = i, score, card
+                end
             end
         end
-    else
-        local btn = findRestProceedButton()
-        if btn then
-            pcall(function() firesignal(btn.Activated) end)
-            log("Rest: proceed")
+
+        if bestIndex then
+            if fire("RestAction", {
+                action = "upgrade",
+                deckIndex = num(bestCard.index, bestIndex),
+            }) then
+                log(string.format("Rest: meminta Smith %s (deck %d, score %.1f)",
+                    tostring(bestCard.name or bestCard.id or "?"),
+                    num(bestCard.index, bestIndex), bestScore))
+            end
+            return
         end
     end
+
+    fire("RestAction", { action = "leave" })
 end
 
 ---------------------------------------------------------------------
@@ -1306,7 +2589,8 @@ local function handlePendingCardChoice(s)
             log("CardChoice: lewati")
             return true
         end
-        return false
+        log("CardChoice: daftar kartu belum tersedia; menunggu state baru")
+        return true
     end
 
     -- Kind yang membuang kartu: buang kartu PALING BURUK.
@@ -1337,11 +2621,24 @@ local function handlePendingCardChoice(s)
         return true
     end
 
-    -- Pilihan satu kartu (transform / upgrade / play / copy): ambil yang terbaik.
+    -- Transform targets the weakest card (preferably a Curse); upgrades and
+    -- positive card picks should choose the strongest available card.
     local isSmith = kind == "upgrade" or kind == "smith"
+    local isTransform = string.find(kind, "transform", 1, true) ~= nil
     local weak = sortedByWeakness(cards, s, isSmith and "smith" or "reward")
-    local best = weak[#weak]
+    local best = isTransform and weak[1] or weak[#weak]
     if best then
+        if not isTransform and best.score <= -1000 then
+            if pc.allowFinish == true then
+                fire("ResolveCardChoice", {
+                    finish = true, choiceId = choiceId, deckIndices = {},
+                })
+                log("CardChoice: tidak memilih kartu Curse/junk; prompt dilewati")
+            else
+                log("CardChoice: hanya tersedia Curse/junk; menunggu pilihan aman")
+            end
+            return true
+        end
         fire("ResolveCardChoice", { choiceId = choiceId, deckIndex = best.index })
         local cardName = best.card and (best.card.name or best.card.id) or "?"
         if isSmith then
@@ -1430,6 +2727,10 @@ local function handleConsumableCardChoice(s)
     if type(ch) ~= "table" then return false end
 
     local refs = ch.refs or ch.choices or {}
+    if #refs == 0 then
+        log("Consumable choice: opsi belum tersedia; menunggu state baru")
+        return true
+    end
     local option = 1
     local bestScore = -1e9
     for i, r in ipairs(refs) do
@@ -1439,6 +2740,11 @@ local function handleConsumableCardChoice(s)
             bestScore = sc
             option = i
         end
+    end
+
+    if bestScore <= -1000 then
+        log("Consumable choice: hanya opsi Curse/junk; menunggu pilihan aman")
+        return true
     end
 
     fire("ResolveCardChoice", {
@@ -1455,21 +2761,52 @@ local function handleHackChoice(s)
     if type(hc) ~= "table" then return false end
 
     local options = hc.options or hc.choices or {}
+    if #options == 0 then
+        log("Hack choice: opsi belum tersedia; menunggu state baru")
+        return true
+    end
     local option = 1
     local bestScore = -1e9
+    local source = string.lower(tostring(hc.source or ""))
     for i, o in ipairs(options) do
-        local sc = type(o) == "table" and cardPickScore(o, s, "hack") or 0
+        local sc
+        if source == "1x1x1x1_hack" and type(o) == "table" then
+            -- Hack options are {status, amount, card}; avoid Code Rot first:
+            -- it deals immediate end-of-turn HP damage, unlike the other
+            -- long-term restrictions. Data Rot 3 is usually less harmful than
+            -- losing one energy, while Mind Rot is preferable to Code Rot.
+            local status = string.lower(tostring(o.status or (o.card or {}).id or ""))
+            local amount = math.max(1, num(o.amount, 1))
+            local severity = {
+                code_rot = 100,
+                mind_rot = 58,
+                energy_rot = 42,
+                data_rot = 36,
+            }
+            sc = -(severity[status] or 70) * amount
+        else
+            sc = type(o) == "table" and cardPickScore(o.card or o, s, "hack") or 0
+        end
         if sc > bestScore then
             bestScore = sc
             option = i
         end
     end
 
+    if source ~= "1x1x1x1_hack" and bestScore <= -1000 then
+        log("Hack choice: hanya opsi Curse/junk; menunggu pilihan aman")
+        return true
+    end
+
+    local chosen = options[option]
+    local chosenStatus = type(chosen) == "table"
+        and tostring(chosen.status or (chosen.card or {}).id or "") or ""
     fire("ResolveHackChoice", {
         choiceId = tostring(hc.id or ""),
         optionIndex = option,
     })
-    log("Hack choice: opsi " .. tostring(option))
+    log("Hack choice: opsi " .. tostring(option)
+        .. (chosenStatus ~= "" and " (" .. chosenStatus .. ")" or ""))
     return true
 end
 
@@ -1478,14 +2815,22 @@ end
 ---------------------------------------------------------------------
 log("RENPŌ Survivor Smart siap. Tekan P atau toggle Master Auto.")
 
-while not getgenv().RENPO_SURVIVOR_STOP do
-    if cfg.enabled then
+while not getgenv().RENPO_SURVIVOR_STOP
+    and getgenv().__RENPO_SURVIVOR_GENERATION == thisGeneration do
+    if cfg.enabled or cfg.statsOverlay then
         local ok, s = pcall(getState)
         if ok and type(s) == "table" then
+            if cfg.statsOverlay then
+                pcall(renderStatsOverlay, s)
+            end
+
+            if cfg.enabled then
             -- Prompt yang muncul di tengah aksi harus dijawab lebih dulu,
             -- kalau tidak game akan macet menunggu jawaban.
-            local handled = false
-            if cfg.requirement then handled = handleCardRequirement(s) end
+            local handled = handleStartingRune(s)
+            if not handled then handled = handleAncientTask(s) end
+            if not handled then handled = handleAncientProceed(s) end
+            if not handled and cfg.requirement then handled = handleCardRequirement(s) end
             if not handled and cfg.cardChoice then handled = handlePendingCardChoice(s) end
             if not handled and cfg.cardChoice then handled = handleConsumableCardChoice(s) end
             if not handled and cfg.hackChoice then handled = handleHackChoice(s) end
@@ -1510,31 +2855,35 @@ while not getgenv().RENPO_SURVIVOR_STOP do
                 if cfg.rest then handleRest(s) end
             elseif mode == "treasure" or phase == "treasure" then
                 if cfg.treasure then
-                    local ws = game:GetService("Workspace")
-                    for _, d in ipairs(ws:GetDescendants()) do
-                        if getAttr(d, "PraxTreasureChest") == true then
-                            local key = "chest:" .. tostring(d)
-                            if not treasureChestDone[key] then
-                                treasureChestDone[key] = true
-                                fire("OpenTreasure", {})
-                                log("Buka treasure chest")
+                    if os.clock() - lastTreasureScan >= 1.5 then
+                        lastTreasureScan = os.clock()
+                        local ws = game:GetService("Workspace")
+                        for _, d in ipairs(ws:GetDescendants()) do
+                            if getAttr(d, "PraxTreasureChest") == true then
+                                local key = "chest:" .. tostring(d)
+                                if not treasureChestDone[key] and fire("OpenTreasure", {}) then
+                                    treasureChestDone[key] = true
+                                    log("Buka treasure chest")
+                                end
                             end
                         end
-                    end
-                    for _, d in ipairs(ws:GetDescendants()) do
-                        if getAttr(d, "PraxTreasureReward") == true then
-                            local key = "reward:" .. tostring(d)
-                            if not treasureChestDone[key] then
-                                treasureChestDone[key] = true
-                                fire("TakeReward", {
-                                    rewardType = tostring(getAttr(d, "PraxTreasureRewardType") or "relic"),
-                                    index = 1,
-                                })
-                                log("Ambil relic dari chest")
+
+                        for _, d in ipairs(ws:GetDescendants()) do
+                            if getAttr(d, "PraxTreasureReward") == true then
+                                local key = "reward:" .. tostring(d)
+                                if not treasureChestDone[key]
+                                    and fire("TakeReward", {
+                                        rewardType = tostring(getAttr(d, "PraxTreasureRewardType") or "relic"),
+                                        index = 1,
+                                    }) then
+                                    treasureChestDone[key] = true
+                                    log("Ambil relic dari chest")
+                                end
                             end
                         end
                     end
                 end
+            end
             end
             end
         end
