@@ -44,6 +44,9 @@ local console = LogTab:CreateConsole({
 
 local cfg = {
     enabled = false,
+    selectedClass = nil,
+    selectedAffinity = nil,
+    selectedWeapon = nil,
     winFirst = true,
     minHpLoss = true,
     delay = 0.35,
@@ -234,10 +237,90 @@ local function num(v, default)
     return default or 0
 end
 
+-- Selection defaults to the live run when available, but only controls the
+-- strategy profile; it does not change the character's in-game loadout.
+do
+    local state = getState()
+    local build = type(state) == "table" and type(state.build) == "table"
+        and state.build or {}
+    cfg.selectedClass = tostring(build.classId or "druid")
+    cfg.selectedAffinity = tostring(build.affinityId or "earth")
+    cfg.selectedWeapon = tostring(build.weaponId or "quarterstaff")
+end
+
 ---------------------------------------------------------------------
 -- UI
 ---------------------------------------------------------------------
 local masterToggle
+local function makeBuildDropdown(name, options, current, flag, onChanged)
+    local initial = current
+    for _, option in ipairs(options) do
+        if option == current then
+            initial = option
+            break
+        end
+    end
+    if initial ~= current then initial = options[1] end
+    return Main:CreateDropdown({
+        name = name,
+        description = "Defense selalu prioritas. Profil ini hanya menyesuaikan scoring, bukan loadout run.",
+        options = options,
+        value = initial,
+        flag = flag,
+        callback = onChanged,
+    })
+end
+
+local classOptions = {
+    "Artificer", "Bard", "Barbarian", "Cleric", "Druid", "Fighter",
+    "Gunslinger", "Monk", "Paladin", "Ranger", "Rogue", "Sorcerer",
+    "Warlock", "Wizard",
+}
+local classIds = {
+    Artificer = "artificer", Bard = "bard", Barbarian = "barbarian",
+    Cleric = "cleric", Druid = "druid", Fighter = "fighter",
+    Gunslinger = "gunslinger", Monk = "monk", Paladin = "paladin",
+    Ranger = "ranger", Rogue = "rogue", Sorcerer = "sorcerer",
+    Warlock = "warlock", Wizard = "wizard",
+}
+local affinityOptions = {
+    "Blood", "Earth", "Fire", "Frost", "Lightning", "None",
+    "Shadow", "Wind",
+}
+local affinityIds = {
+    Blood = "blood", Earth = "earth", Fire = "fire", Frost = "frost",
+    Lightning = "lightning", None = "none", Shadow = "shadow", Wind = "wind",
+}
+local weaponOptions = {
+    "Battleaxe", "Bow", "Daggers", "Fists", "Great Shield", "Greatcannon",
+    "Greathammer", "Greatsword", "Pistols", "Quarterstaff", "Rapier",
+    "Rifle", "Spear", "Sword", "Wand",
+}
+local weaponIds = {
+    Battleaxe = "battleaxe", Bow = "bow", Daggers = "daggers",
+    Fists = "fists", ["Great Shield"] = "great_shield",
+    Greatcannon = "greatcannon", Greathammer = "greathammer",
+    Greatsword = "greatsword", Pistols = "pistols",
+    Quarterstaff = "quarterstaff", Rapier = "rapier", Rifle = "rifle",
+    Spear = "spear", Sword = "sword", Wand = "wand",
+}
+local function labelForId(options, ids, id)
+    for _, label in ipairs(options) do
+        if ids[label] == id then return label end
+    end
+    return options[1]
+end
+
+makeBuildDropdown("Strategy Class", classOptions,
+    labelForId(classOptions, classIds, cfg.selectedClass), "StrategyClass",
+    function(value) cfg.selectedClass = classIds[value] or cfg.selectedClass end)
+makeBuildDropdown("Strategy Element", affinityOptions,
+    labelForId(affinityOptions, affinityIds, cfg.selectedAffinity), "StrategyElement",
+    function(value) cfg.selectedAffinity = affinityIds[value] or cfg.selectedAffinity end)
+makeBuildDropdown("Strategy Weapon", weaponOptions,
+    labelForId(weaponOptions, weaponIds, cfg.selectedWeapon), "StrategyWeapon",
+    function(value) cfg.selectedWeapon = weaponIds[value] or cfg.selectedWeapon end)
+
 masterToggle = Main:CreateToggle({
     name = "Master Auto",
     description = "Nyalaikan semua otomatisasi",
@@ -664,6 +747,8 @@ local function attackThreatOf(e)
     return threatOf(e)
 end
 
+local cardBuildSynergy
+
 -- Server sudah menghitung HP yang PASTI hilang setelah block/status/poison.
 -- Pakai angka itu bila tersedia; fallback manual kalau tidak.
 local function stAmount(t, id)
@@ -963,6 +1048,12 @@ local function cardTargetScore(c, b, s, enemies, incoming, needBlock, lethal, t)
     end
     if c.retained == true or c.willRetain == true then score = score + 4 end
 
+    -- Build preference is a tie-breaker, not a replacement for defense:
+    -- block scoring (including lethal protection) is evaluated above first.
+    if cardBuildSynergy then
+        score = score + math.min(4, cardBuildSynergy(c, s) * 0.08)
+    end
+
     local cost = math.max(0, num(c.cost, 0))
     score = score - cost * 3
     if cfg.winFirst then
@@ -972,7 +1063,7 @@ local function cardTargetScore(c, b, s, enemies, incoming, needBlock, lethal, t)
 end
 
 local function cardBlockPotential(c)
-    local best = 0
+    local best = math.max(0, num(c.base_block, num(c.baseBlock, 0)))
     local outcome = type(c.outcome) == "table" and c.outcome or {}
     if outcome.available ~= false then
         best = math.max(best, num(outcome.block, 0))
@@ -1159,9 +1250,9 @@ local function handleBattle(s)
     local alive = {}
     local targets = {}
     local statusWillKill = {}
+    local dutchmanActive = false
     for i, e in ipairs(b.enemies or {}) do
-        if not e.dead and num(e.hp, 0) > 0
-            and e.untargetable ~= true and tostring(e.id or "") ~= "the_dutchman" then
+        if not e.dead and num(e.hp, 0) > 0 then
             local entry = {
                 i = num(e.index, i),
                 e = e,
@@ -1177,13 +1268,17 @@ local function handleBattle(s)
             local pendingStatus = math.max(0, num(e.pendingStatusDamage, 0))
             local status = type(e.status) == "table" and e.status or {}
             local burn = math.max(0, num(status.burn, 0))
+            if stAmount(status, "the_dutchman") > 0 then
+                dutchmanActive = true
+            end
             -- Burn bypasses enemy block/defense: compare its tick to HP only,
             -- never to HP + block. Keep the public pending-damage preview too
             -- for extra burn triggers, poison, and other guaranteed status ticks.
             local diesToBurn = burn > 0 and burn >= hp
             local diesToStatus = diesToBurn or (pendingStatus > 0 and pendingStatus >= hp)
             statusWillKill[entry.i] = diesToStatus
-            if not diesToStatus then
+            if not diesToStatus and e.untargetable ~= true
+                and tostring(e.id or "") ~= "the_dutchman" then
                 targets[#targets + 1] = entry
             end
         end
@@ -1195,7 +1290,10 @@ local function handleBattle(s)
     -- Musuh dengan active=false (flying / wave berikutnya) TETAP bisa ditarget.
     -- Ini penyebab script berhenti saat musuh pertama mati: semua musuh
     -- dimasukkan, bukan hanya yang active.
-    local enemies = targets
+    -- The Dutchman status phases the boss out of combat. Suppress offensive
+    -- target selection for the whole phase, but retain its intent so we can
+    -- spend playable block cards before ending each turn.
+    local enemies = dutchmanActive and {} or targets
 
     -- If there are no attack targets because an enemy disappeared/turned
     -- untargetable, still spend playable block cards without a target before
@@ -1209,13 +1307,16 @@ local function handleBattle(s)
                 break
             end
         end
-        if not allDieToStatus and playDefenseWithoutTarget(s, b) then
+        if (dutchmanActive or not allDieToStatus)
+            and playDefenseWithoutTarget(s, b) then
             return
         end
         if os.clock() - lastEndTurn > 2 then
             lastEndTurn = os.clock()
             if fire("EndTurn", { confirmed = true, intent = "end_turn" }) then
-                log(allDieToStatus
+                log(dutchmanActive
+                    and "The Dutchman aktif: tidak menyerang; defense yang playable sudah dipakai, EndTurn menunggu fase hilang"
+                    or allDieToStatus
                     and "EndTurn: semua musuh akan mati oleh tick status sebelum menyerang"
                     or "EndTurn: tidak ada target; kartu defense tidak tersedia")
             end
@@ -1754,21 +1855,50 @@ local function startingRuneRisk(choice, s)
 
     local function harmfulEffect(value, depth)
         if type(value) ~= "table" or depth > 5 then return false end
-        local effect = string.lower(tostring(value.effect or value.kind or value.id or ""))
+        local effect = string.lower(tostring(
+            value.effect or value.kind or value.type or value.action or value.id or ""
+        ))
         local harmful = {
             curse = true, add_curse = true, lose_hp = true, hp_loss = true,
+            damage = true,
             lose_max_hp = true, max_hp_loss = true,
             lose_all_but_one_max_hp = true, self_damage = true,
             lose_gold = true, gold_loss = true, self_poison = true,
         }
         if harmful[effect] then return true end
+        -- Some relic/event definitions encode a max-HP change as
+        -- {effect = "max_hp", val = -N}; the old text/field checks treated
+        -- "max hp" as a benefit and missed this negative delta.
+        if (effect == "max_hp" or effect == "maximum_health")
+            and num(value.val or value.amount or value.delta, 0) < 0 then
+            return true
+        end
         for key, child in pairs(value) do
             local lowered = string.lower(tostring(key))
-            if (lowered == "max_hp_loss" or lowered == "hp_loss"
+            local compact = string.gsub(lowered, "[^%w]", "")
+            local childText = type(child) == "string" and string.lower(child) or ""
+            local cardField = lowered == "card" or lowered == "cardid"
+                or lowered == "card_id" or lowered == "cardname"
+                or lowered == "card_name" or lowered == "name" or lowered == "id"
+            if cardField and childText ~= "" then
+                local cardId = string.gsub(childText, "[^%w_]", "")
+                if string.find(cardId, "curse", 1, true) or BAD_CARD_IDS[cardId] then
+                    return true
+                end
+            end
+            if lowered == "counts_as_curse" and child == true then
+                return true
+            end
+            if (lowered == "max_hp_loss" or compact == "maxhploss"
+                or compact == "losemaxhp" or lowered == "hp_loss"
                 or lowered == "self_damage" or lowered == "curse"
                 or lowered == "lose_gold" or lowered == "gold_loss"
                 or lowered == "self_poison")
                 and (child == true or num(child, 0) > 0) then
+                return true
+            end
+            if (lowered == "max_hp" or lowered == "maximum_health")
+                and num(child, 0) < 0 then
                 return true
             end
             if type(child) == "table" and harmfulEffect(child, depth + 1) then
@@ -1779,11 +1909,20 @@ local function startingRuneRisk(choice, s)
     end
     if harmfulEffect(choice, 0) then return true, "mengandung efek berbahaya" end
 
-    local description = string.lower(tostring(choice.desc or choice.description or ""))
+    local description = string.lower(table.concat({
+        tostring(choice.desc or ""),
+        tostring(choice.description or ""),
+        tostring(choice.text or ""),
+        tostring(choice.tooltip or ""),
+        tostring(choice.details or ""),
+    }, " "))
     local riskyPhrases = {
         "curse", "take damage", "lose hp",
         "lose max hp", "lose all but", "damage yourself",
-        "reduce max hp", "lose gold", "pay ",
+        "reduce max hp", "reduce max health", "reduce your maximum health",
+        "lose max health", "lose maximum health", "sacrifice max health",
+        "sacrifice maximum health", "decrease max hp", "decrease max health",
+        "lose gold", "pay ",
         "sacrifice", "poison yourself",
     }
     for _, phrase in ipairs(riskyPhrases) do
@@ -1814,7 +1953,11 @@ local function startingRuneScore(choice, s)
     addIfContains({"heal", "healing", "restore hp"}, 26)
     addIfContains({"block", "guard", "defense"}, 25)
     addIfContains({"burn", "damage", "attack", "strength"}, 22)
-    addIfContains({"max hp", "maximum health"}, 20)
+    -- Do not grant a positive score just because a harmful description
+    -- contains the words "max hp". Negative numeric deltas are rejected above;
+    -- only explicit gain/increase language gets the max-HP bonus.
+    addIfContains({"gain max hp", "gain maximum health", "increase max hp",
+        "increase maximum health", "max hp increased"}, 20)
     addIfContains({"relic", "potion", "consumable"}, 16)
     addIfContains({"combat", "battle", "enemy"}, 12)
     addIfContains({"gold", "tix"}, 10)
@@ -2087,6 +2230,112 @@ local function deckProfile(s)
     return { atk = atk, def = def, util = util, total = total }
 end
 
+-- Build-aware bonuses are deliberately additive and modest: actual previewed
+-- damage/block remains the primary signal, while rewards can favor a coherent
+-- class/affinity/weapon package over an unrelated card of the same role.
+cardBuildSynergy = function(c, s)
+    local build = (s or {}).build or {}
+    local classId = string.lower(tostring(cfg.selectedClass or build.classId or ""))
+    local affinityId = string.lower(tostring(cfg.selectedAffinity or build.affinityId or ""))
+    local weaponId = string.lower(tostring(cfg.selectedWeapon
+        or build.weaponId or build.weapon_id or ""))
+    local id = cardId(c)
+    local desc = string.lower(tostring(c.desc or c.printed_desc or ""))
+    local bonus = 0
+
+    local function hasTag(wanted)
+        for _, tag in pairs(type(c.tags) == "table" and c.tags or {}) do
+            if string.lower(tostring(tag)) == wanted then return true end
+        end
+        return false
+    end
+
+    if classId ~= "" and string.lower(tostring(c.class_owner or "")) == classId then
+        bonus = bonus + 14
+    end
+
+    if affinityId ~= "" and (hasTag(affinityId)
+        or string.lower(tostring(c.ownOrb or "")) == affinityId) then
+        bonus = bonus + 8
+    end
+
+    if weaponId ~= "" and (string.lower(tostring(c.weapon_id or "")) == weaponId
+        or hasTag(weaponId)) then
+        bonus = bonus + 10
+    end
+
+    if affinityId ~= "" and affinityId ~= "none"
+        and (hasTag(affinityId) or string.find(id, affinityId, 1, true)
+            or string.lower(tostring(c.ownOrb or "")) == affinityId
+            or (affinityId == "fire" and isBurnCard(c))) then
+        local typ = string.lower(tostring(c.typeName or c.type_name or ""))
+        bonus = bonus + 8
+        if affinityId == "earth" then
+            -- Earth's pool rewards playing Powers: draw/energy, then extra
+            -- defense/damage and cost reduction from Powers played.
+            if typ == "power" then bonus = bonus + 15 end
+            if string.find(desc, "whenever you play a pwr", 1, true)
+                or string.find(desc, "for each pwr", 1, true)
+                or string.find(desc, "per power played", 1, true)
+                or string.find(desc, "next pwr", 1, true) then
+                bonus = bonus + 9
+            end
+        elseif affinityId == "fire" then
+            -- Fire rewards should connect through Burn without overruling
+            -- the global defensive scoring weights.
+            if isBurnCard(c) or string.find(desc, "burn", 1, true) then
+                bonus = bonus + 14
+            end
+        elseif affinityId == "frost" and string.find(desc, "frost", 1, true) then
+            bonus = bonus + 8
+        elseif affinityId == "lightning" and string.find(desc, "lightning", 1, true) then
+            bonus = bonus + 8
+        elseif affinityId == "wind" and string.find(desc, "wind", 1, true) then
+            bonus = bonus + 8
+        end
+    end
+
+    if weaponId == "quarterstaff" then
+        if string.find(id, "orb_", 1, true)
+            or string.find(desc, "channel", 1, true)
+            or string.find(desc, "evoke", 1, true)
+            or string.find(desc, "orb you have", 1, true) then
+            bonus = bonus + 18
+            -- This build's own orb is Earth, so cards that channel its orb
+            -- directly reinforce both the weapon and affinity package.
+            if affinityId ~= "" and (string.find(desc, affinityId, 1, true)
+                or string.lower(tostring(c.ownOrb or "")) == affinityId) then
+                bonus = bonus + 8
+            end
+        end
+    end
+
+    local liveClass = string.lower(tostring(build.classId or ""))
+    if classId == "druid" and liveClass == "druid"
+        and tostring(build.abilityId or "") == "stampede"
+        and isAttackCard(c) then
+        -- Stampede makes the next ATK hit every enemy; extra hits multiply
+        -- that payoff, while the bonus stays below meaningful combat value.
+        bonus = bonus + 8 + math.min(12, math.max(0, num(c.hits, 1) - 1) * 4)
+        if c.all_enemies == true or c.allEnemies == true
+            or hasTag("aoe") or string.find(desc, "all enemies", 1, true) then
+            bonus = bonus + 8
+        end
+    end
+
+    if classId == "druid" and liveClass == "druid"
+        and tostring(build.passiveId or "") == "ancient_growth"
+        and (string.find(desc, "ground", 1, true)
+            or string.find(desc, "gain thorns", 1, true)) then
+        bonus = bonus + 10
+    end
+    if classId == "druid" and (string.find(desc, "ground", 1, true)
+        or string.find(desc, "thorns", 1, true)) then
+        bonus = bonus + 8
+    end
+    return bonus
+end
+
 -- purpose: "reward" | "discard" | "enchant" | "shop" | "play"
 cardPickScore = function(c, s, purpose)
     if type(c) ~= "table" then return -1e9 end
@@ -2120,6 +2369,7 @@ cardPickScore = function(c, s, purpose)
             sc = sc + statusValueForTarget(k, v) * 0.5
         end
     end
+    sc = sc + cardBuildSynergy(c, s)
 
     local p = deckProfile(s)
     if blk > 0 then sc = sc + (1 - p.def / p.total) * 12 end
